@@ -28,7 +28,7 @@ def notices(directory):
 def modules(platform, arch):
     language = "java" if platform == "android" else "objc"
     env = os.environ | {"GOOS": platform, "GOARCH": arch, "CGO_ENABLED": "1", "GOTOOLCHAIN": "local"}
-    result = command("go", "list", "-deps", "-f", '{{with .Module}}{{if .Version}}{{.Path}}\t{{.Version}}\t{{.Dir}}{{end}}{{end}}',
+    result = command("go", "list", "-deps", "-f", '{{with .Module}}{{if .Version}}{{with or .Replace .}}{{.Path}}\t{{.Version}}\t{{.Dir}}{{end}}{{end}}{{end}}',
                      "./mobile", f"golang.org/x/mobile/bind/{language}", env=env)
     return sorted(set(tuple(line.split("\t")) for line in result.splitlines() if line.strip()))
 

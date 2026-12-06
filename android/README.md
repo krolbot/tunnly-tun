@@ -24,6 +24,9 @@ runs `VpnService.protect`, `Network.bindSocket`, and DNS through one immutable
 `TunnelProfile.networkPlan` and `TunnelSession.state()` return Kotlin types;
 callers do not need to import the generated Java bridge or parse its JSON.
 
+On Android, the SDK does not populate Go's private IPv6 zone caches. Use an
+unscoped IP address or a hostname for tunnel endpoints.
+
 ## Packaging
 
 On the Android CI runner, use Go 1.27.4, JDK 17, Gradle 9.5.1, Python 3.11+, Android SDK Platform 35, and Android NDK r28 or newer. From a clean checkout run:
