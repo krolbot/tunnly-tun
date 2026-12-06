@@ -18,7 +18,9 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -26,6 +28,8 @@ import (
 	"time"
 
 	"github.com/krolbot/tunnly-tun/internal/engine"
+	"github.com/xtls/xray-core/common/net/cnc"
+	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func TestPrepareStartProbeAndOverride(t *testing.T) {
@@ -36,7 +40,16 @@ func TestPrepareStartProbeAndOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
+	other := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	other.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}}
+	other.StartTLS()
+	defer other.Close()
 	holding, released := make(chan struct{}, 2), make(chan struct{}, 2)
+	aReady, aResume := make(chan struct{}), make(chan struct{})
+	resumeA := sync.OnceFunc(func() { close(aResume) })
+	defer resumeA()
 	go func() {
 		for {
 			connection, err := listener.Accept()
@@ -48,6 +61,10 @@ func TestPrepareStartProbeAndOverride(t *testing.T) {
 				request, err := http.ReadRequest(bufio.NewReader(connection))
 				if err == nil {
 					_ = request.Body.Close()
+					if request.URL.Path == "/continuity" {
+						close(aReady)
+						<-aResume
+					}
 					if request.URL.Path == "/hold" {
 						holding <- struct{}{}
 						_, _ = io.Copy(io.Discard, connection)
@@ -64,7 +81,7 @@ func TestPrepareStartProbeAndOverride(t *testing.T) {
 		}
 	}()
 
-	profile, err := Prepare(testProfile(), "")
+	profile, err := Prepare(testProfile(other.Listener.Addr().String()), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +115,33 @@ func TestPrepareStartProbeAndOverride(t *testing.T) {
 	if latency < 0 {
 		t.Fatalf("negative latency: %v", latency)
 	}
-	if _, err := runtime.Probe(context.Background(), "out-b", url, http.StatusNoContent); !errors.Is(err, engine.ErrProbe) {
+	// The URL targets A. Only B redirects to the server returning 202.
+	if _, err := runtime.Probe(context.Background(), "out-a", url, http.StatusAccepted); !errors.Is(err, engine.ErrProbe) {
+		t.Fatalf("A unexpectedly reached B: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	aDone := make(chan error, 1)
+	go func() {
+		_, err := runtime.Probe(ctx, "out-a", "https://"+listener.Addr().String()+"/continuity", http.StatusNoContent)
+		aDone <- err
+	}()
+	select {
+	case <-aReady:
+	case <-ctx.Done():
+		t.Fatal("A did not establish its connection")
+	}
+	if _, err := runtime.Probe(ctx, "out-b", url, http.StatusAccepted); err != nil {
+		t.Fatalf("B did not reach its own server: %v", err)
+	}
+	resumeA()
+	if err := <-aDone; err != nil {
+		t.Fatalf("A did not complete on its existing connection after probing B: %v", err)
+	}
+	if _, err := runtime.Probe(context.Background(), "out-b", "https://127.0.0.2/probe", http.StatusAccepted); !errors.Is(err, engine.ErrProbe) {
+		t.Fatalf("redirected socket accepted a certificate for the wrong IP: %v", err)
+	}
+	if _, err := runtime.Probe(context.Background(), "blocked", url, http.StatusNoContent); !errors.Is(err, engine.ErrProbe) {
 		t.Fatalf("blocked outbound fell back: %v", err)
 	}
 	if _, err := runtime.Probe(context.Background(), "absent", url, 204); !errors.Is(err, engine.ErrNoCandidate) {
@@ -152,6 +195,65 @@ func TestPrepareStartProbeAndOverride(t *testing.T) {
 	if protected == 0 {
 		t.Fatal("probe socket was not protected")
 	}
+}
+
+func TestProbeInterruptsStalledXrayWrite(t *testing.T) {
+	for _, want := range []error{engine.ErrCancelled, engine.ErrTimeout} {
+		t.Run(want.Error(), func(t *testing.T) {
+			// Use the same connection and pipe types as core.Dial. Fill the
+			// uplink and leave the other end unread so ClientHello blocks.
+			uplink, writer := pipe.New(pipe.WithSizeLimit(0))
+			defer uplink.Interrupt()
+			downlink, _ := pipe.New()
+			conn := &writeObservedConn{
+				Conn:    cnc.NewConnection(cnc.ConnectionInputMulti(writer), cnc.ConnectionOutputMulti(downlink)),
+				started: make(chan struct{}),
+			}
+			if _, err := conn.Conn.Write([]byte("queued")); err != nil {
+				t.Fatal(err)
+			}
+			limit := 2 * time.Second
+			if want == engine.ErrTimeout {
+				limit = 250 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), limit)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- probeHTTPS(ctx, conn, &url.URL{Scheme: "https", Host: "probe.test"}, 204)
+			}()
+			select {
+			case <-conn.started:
+			case <-ctx.Done():
+				t.Fatal("probe did not start writing")
+			}
+			if want == engine.ErrCancelled {
+				cancel()
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, want) {
+					t.Fatalf("got %v, want %v", err, want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("probe did not return after cancellation")
+			}
+			if _, err := conn.Conn.Write([]byte("closed")); !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("probe left the connection open: %v", err)
+			}
+		})
+	}
+}
+
+type writeObservedConn struct {
+	net.Conn
+	started chan struct{}
+	once    sync.Once
+}
+
+func (c *writeObservedConn) Write(data []byte) (int, error) {
+	c.once.Do(func() { close(c.started) })
+	return c.Conn.Write(data)
 }
 
 func TestPrepareRejectsUnsupportedTunMetadata(t *testing.T) {
@@ -437,19 +539,20 @@ func (u *testUnderlay) Protect(int) error {
 }
 func (*testUnderlay) Resolve(context.Context, string) ([]netip.Addr, error) { return nil, nil }
 
-func testProfile() string {
-	return `{
+func testProfile(redirect string) string {
+	return fmt.Sprintf(`{
 		"inbounds":[{"protocol":"tun","tag":"tun","settings":{"gateway":["10.0.0.1"]}}],
 		"outbounds":[
 			{"protocol":"freedom","tag":"direct"},
 			{"protocol":"freedom","tag":"out-a"},
-			{"protocol":"blackhole","tag":"out-b"}
+			{"protocol":"freedom","tag":"out-b","settings":{"redirect":%q}},
+			{"protocol":"blackhole","tag":"blocked"}
 		],
 		"routing":{
 			"balancers":[{"tag":"balance","selector":["out-"]}],
 			"rules":[{"type":"field","inboundTag":["tun"],"balancerTag":"balance"}]
 		}
-	}`
+	}`, redirect)
 }
 
 func testCertificate(t *testing.T) (string, tls.Certificate) {

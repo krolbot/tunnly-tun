@@ -483,7 +483,7 @@ func (r *Runtime) Probe(ctx context.Context, tag, rawURL string, status int) (ti
 		return 0, err
 	}
 	target, err := url.Parse(rawURL)
-	if err != nil || target.Scheme != "https" || target.Host == "" || target.User != nil || target.Fragment != "" {
+	if err != nil || target.Scheme != "https" || target.Hostname() == "" || target.User != nil || target.Fragment != "" {
 		return 0, configError("probe URL")
 	}
 	if status < 100 || status > 599 {
@@ -508,33 +508,45 @@ func (r *Runtime) Probe(ctx context.Context, tag, rawURL string, status int) (ti
 	if err != nil {
 		return 0, contextOrProbeError(ctx)
 	}
+	if err := probeHTTPS(ctx, connection, target, status); err != nil {
+		return 0, err
+	}
+	return time.Since(started), nil
+}
+
+func probeHTTPS(ctx context.Context, connection xnet.Conn, target *url.URL, status int) error {
+	// core.Dial returns a connection with no-op deadlines. Closing it
+	// interrupts both read and write, including a stalled TLS handshake.
 	var closeOnce sync.Once
 	closeConn := func() { closeOnce.Do(func() { _ = connection.Close() }) }
 	stop := context.AfterFunc(ctx, closeConn)
 	defer stop()
 	defer closeConn()
+	if err := ctx.Err(); err != nil {
+		return contextError(err)
+	}
 
-	tlsConnection := tls.Client(connection, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+	tlsConnection := tls.Client(connection, &tls.Config{ServerName: target.Hostname(), MinVersion: tls.VersionTLS12})
 	if err := tlsConnection.HandshakeContext(ctx); err != nil {
-		return 0, contextOrProbeError(ctx)
+		return contextOrProbeError(ctx)
 	}
 	request := &http.Request{Method: http.MethodGet, URL: target, Host: target.Host, Close: true}
 	if err := request.Write(tlsConnection); err != nil {
-		return 0, contextOrProbeError(ctx)
+		return contextOrProbeError(ctx)
 	}
 	response, err := http.ReadResponse(bufio.NewReader(tlsConnection), request)
 	if err != nil {
-		return 0, contextOrProbeError(ctx)
+		return contextOrProbeError(ctx)
 	}
 	closeConn()
 	_ = response.Body.Close()
 	if ctx.Err() != nil {
-		return 0, contextOrProbeError(ctx)
+		return contextOrProbeError(ctx)
 	}
 	if response.StatusCode != status || response.StatusCode/100 == 3 {
-		return 0, engine.ErrProbe
+		return engine.ErrProbe
 	}
-	return time.Since(started), nil
+	return nil
 }
 
 func (r *Runtime) hasOutbound(tag string) error {
