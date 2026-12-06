@@ -154,11 +154,15 @@ func TestAutoSelectionIgnoresManualProbe(t *testing.T) {
 type selectorRuntime struct {
 	mu        sync.Mutex
 	overrides []string
+	tags      []string
 	probe     func(context.Context, string) error
 }
 
 func (*selectorRuntime) Close() error { return nil }
-func (*selectorRuntime) Candidates(string) ([]string, error) {
+func (r *selectorRuntime) Candidates(string) ([]string, error) {
+	if r.tags != nil {
+		return r.tags, nil
+	}
 	return []string{"out-a", "out-b"}, nil
 }
 func (r *selectorRuntime) Override(_ string, tag string) error {
@@ -229,6 +233,40 @@ func TestLateAutoResultCannotOverride(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestAutoSearchKeepsSelectionAndResumesPastDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		r := &selectorRuntime{
+			tags: []string{"a", "b", "c", "d", "e", "f", "g"},
+			probe: func(ctx context.Context, tag string) error {
+				if (tag == "a" && time.Since(started) == 0) || tag == "g" {
+					return nil
+				}
+				<-ctx.Done()
+				return engine.ErrTimeout
+			},
+		}
+		s := startTestSelector(t, r)
+		waitSelected(t, s, "a")
+		// 30s healthy interval + two 3s A failures + one 12s search window.
+		time.Sleep(49 * time.Second)
+		synctest.Wait()
+		var state sessionState
+		if err := json.Unmarshal([]byte(s.State()), &state); err != nil {
+			t.Fatal(err)
+		}
+		if state.Selected != "a" || state.AutoStatus != code(engine.ErrNoCandidate) {
+			t.Fatalf("failed search lost A: %s", s.State())
+		}
+		// Allow the retry interval, A reconfirmation, and a probe before G.
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		if got := r.overrideTargets(); len(got) != 2 || got[1] != "g" {
+			t.Fatalf("search did not resume after the last candidate: %v", got)
+		}
+	})
 }
 
 func startTestSelector(t *testing.T, r *selectorRuntime) *Session {

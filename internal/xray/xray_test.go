@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -162,18 +163,8 @@ func TestPrepareRejectsUnsupportedTunMetadata(t *testing.T) {
 
 func TestPacketStackRoutesTaggedTCPAndUDP(t *testing.T) {
 	destination := testHostAddress(t)
-	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IP(destination.AsSlice())})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udp.Close()
-	go func() {
-		buffer := make([]byte, 128)
-		n, address, err := udp.ReadFromUDP(buffer)
-		if err == nil {
-			_, _ = udp.WriteToUDP(append([]byte("udp:"), buffer[:n]...), address)
-		}
-	}()
+	a := udpEcho(t, destination, "A:")
+	b := udpEcho(t, destination, "B:")
 
 	tcp, err := net.Listen("tcp4", net.JoinHostPort(destination.String(), "0"))
 	if err != nil {
@@ -193,7 +184,7 @@ func TestPacketStackRoutesTaggedTCPAndUDP(t *testing.T) {
 		}
 	}()
 
-	profile, err := Prepare(packetProfile(), "")
+	profile, err := Prepare(packetProfile(b.String()), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,28 +194,34 @@ func TestPacketStackRoutesTaggedTCPAndUDP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer runtime.Close()
+	if err := runtime.Override("balance", "packet-a"); err != nil {
+		t.Fatal(err)
+	}
 
 	source := netip.MustParseAddr("10.0.0.2")
 	loopback := destination
-	udpPayload := []byte("request")
-	port.in <- ipv4Packet(source, loopback, 17, udpSegment(43001, uint16(udp.LocalAddr().(*net.UDPAddr).Port), udpPayload))
-	packet := waitPacket(t, port, func(packet []byte) bool {
-		protocol, payload, ok := ipv4Payload(packet)
-		return ok && protocol == 17 && len(payload) >= 8 && bytes.Equal(payload[8:], append([]byte("udp:"), udpPayload...))
-	})
-	_, payload, _ := ipv4Payload(packet)
-	if got, want := binary.BigEndian.Uint16(payload[0:2]), uint16(udp.LocalAddr().(*net.UDPAddr).Port); got != want {
-		t.Fatalf("UDP source port = %d, want %d", got, want)
+	assertUDP := func(clientPort uint16, want string) {
+		t.Helper()
+		port.in <- ipv4Packet(source, loopback, 17, udpSegment(clientPort, a.Port(), []byte("request")))
+		packet := waitPacket(t, port, func(packet []byte) bool {
+			protocol, payload, ok := ipv4Payload(packet)
+			return ok && protocol == 17 && len(payload) >= 8 && binary.BigEndian.Uint16(payload[2:4]) == clientPort
+		})
+		_, payload, _ := ipv4Payload(packet)
+		if string(payload[8:]) != want || binary.BigEndian.Uint16(payload[0:2]) != a.Port() {
+			t.Fatalf("UDP response %q from port %d, want %q from %d", payload[8:], binary.BigEndian.Uint16(payload[0:2]), want, a.Port())
+		}
 	}
+	assertUDP(43001, "A:request")
 
 	tcpAddress := tcp.Addr().(*net.TCPAddr)
 	clientPort, clientSequence := uint16(43002), uint32(100)
 	port.in <- ipv4Packet(source, loopback, 6, tcpSegment(source, loopback, clientPort, uint16(tcpAddress.Port), clientSequence, 0, 0x02, nil))
-	packet = waitPacket(t, port, func(packet []byte) bool {
+	packet := waitPacket(t, port, func(packet []byte) bool {
 		protocol, payload, ok := ipv4Payload(packet)
 		return ok && protocol == 6 && len(payload) >= 20 && binary.BigEndian.Uint16(payload[2:4]) == clientPort && payload[13]&0x12 == 0x12
 	})
-	_, payload, _ = ipv4Payload(packet)
+	_, payload, _ := ipv4Payload(packet)
 	serverSequence := binary.BigEndian.Uint32(payload[4:8])
 	port.in <- ipv4Packet(source, loopback, 6, tcpSegment(source, loopback, clientPort, uint16(tcpAddress.Port), clientSequence+1, serverSequence+1, 0x10, nil))
 	port.in <- ipv4Packet(source, loopback, 6, tcpSegment(source, loopback, clientPort, uint16(tcpAddress.Port), clientSequence+1, serverSequence+1, 0x18, []byte("GET / HTTP/1.1\r\nHost: packet.test\r\nConnection: close\r\n\r\n")))
@@ -246,6 +243,26 @@ func TestPacketStackRoutesTaggedTCPAndUDP(t *testing.T) {
 			t.Fatalf("TCP response did not return through tagged TUN: %q", response.Bytes())
 		}
 	}
+	if err := runtime.Override("balance", "packet-b"); err != nil {
+		t.Fatal(err)
+	}
+	assertUDP(43003, "B:request")
+}
+
+func udpEcho(t *testing.T, address netip.Addr, label string) netip.AddrPort {
+	t.Helper()
+	socket, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(address, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = socket.Close() })
+	go func() {
+		buffer := make([]byte, 128)
+		if n, peer, err := socket.ReadFromUDPAddrPort(buffer); err == nil {
+			_, _ = socket.WriteToUDPAddrPort(append([]byte(label), buffer[:n]...), peer)
+		}
+	}()
+	return socket.LocalAddr().(*net.UDPAddr).AddrPort()
 }
 
 func testHostAddress(t *testing.T) netip.Addr {
@@ -273,12 +290,14 @@ func testHostAddress(t *testing.T) netip.Addr {
 	return netip.Addr{}
 }
 
-func packetProfile() string {
-	return `{
+func packetProfile(redirect string) string {
+	return fmt.Sprintf(`{
 		"inbounds":[{"protocol":"tun","tag":"required-tun-tag","settings":{"gateway":["10.0.0.1"]}}],
-		"outbounds":[{"protocol":"blackhole","tag":"default-blocked"},{"protocol":"freedom","tag":"packet-route"}],
-		"routing":{"rules":[{"type":"field","inboundTag":["required-tun-tag"],"outboundTag":"packet-route"}]}
-	}`
+		"outbounds":[{"protocol":"blackhole","tag":"default-blocked"},{"protocol":"freedom","tag":"packet-a"},
+			{"protocol":"freedom","tag":"packet-b","settings":{"redirect":%q}}],
+		"routing":{"balancers":[{"tag":"balance","selector":["packet-"]}],
+			"rules":[{"type":"field","inboundTag":["required-tun-tag"],"balancerTag":"balance"}]}
+	}`, redirect)
 }
 
 type packetTestPort struct {
