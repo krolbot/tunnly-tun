@@ -17,11 +17,13 @@ import (
 	"github.com/krolbot/tunnly-tun/internal/engine"
 )
 
-var newBind = func(underlay engine.Underlay) conn.Bind { return &protectedBind{underlay: underlay} }
-
 // Start creates an attempt-owned TUN adapter and bind. The supplied Port may be
 // closed by the returned Runtime and is never reused after Close.
 func (p *Profile) Start(ctx context.Context, port engine.Port, underlay engine.Underlay, mtu int) (*Runtime, error) {
+	return p.start(ctx, port, underlay, mtu, &protectedBind{underlay: underlay})
+}
+
+func (p *Profile) start(ctx context.Context, port engine.Port, underlay engine.Underlay, mtu int, bind conn.Bind) (*Runtime, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, startContextError(err)
 	}
@@ -40,7 +42,6 @@ func (p *Profile) Start(ctx context.Context, port engine.Port, underlay engine.U
 		return nil, err
 	}
 	adapter := &portTUN{port: port, mtu: mtu, events: make(chan tun.Event)}
-	bind := newBind(underlay)
 	dev := device.NewDevice(adapter, bind, &device.Logger{Verbosef: device.DiscardLogf, Errorf: device.DiscardLogf})
 	runtime := &Runtime{device: dev, port: adapter, bind: bind}
 	if err := dev.IpcSet(uapi); err != nil {
@@ -113,13 +114,7 @@ func (r *Runtime) startFailure(cause error) (*Runtime, error) {
 func (r *Runtime) Close() error {
 	r.once.Do(func() {
 		r.device.Close()
-		if err := r.port.closeErr(); err != nil {
-			r.err = err
-			return
-		}
-		if err := r.bind.Close(); err != nil {
-			r.err = err
-		}
+		r.err = errors.Join(r.port.Close(), r.bind.Close())
 	})
 	return r.err
 }
@@ -148,7 +143,7 @@ func (t *portTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	sizes[0] = n + offset
+	sizes[0] = n
 	return 1, nil
 }
 
@@ -168,5 +163,3 @@ func (t *portTUN) Close() error {
 	t.once.Do(func() { t.err = t.port.Close(); close(t.events) })
 	return t.err
 }
-
-func (t *portTUN) closeErr() error { return t.err }

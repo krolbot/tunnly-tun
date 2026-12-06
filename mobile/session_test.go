@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -63,6 +64,70 @@ func TestSessionReplacesOnlyAfterCleanup(t *testing.T) {
 	if e = s.Stop(1000); e != nil || stops.Load() != 2 {
 		t.Fatalf("stop: %v, %d", e, stops.Load())
 	}
+}
+
+func TestPacketReadFailureClosesAttemptOnceAndNextEpochRecovers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failRead := make(chan struct{})
+		var attempts []*failingReadPort
+		profile := &Profile{start: func(_ context.Context, port engine.Port, _ engine.Underlay, _ int) (engine.Runtime, error) {
+			go port.ReadPacket(make([]byte, 1500))
+			return port, nil // The native runtime also closes its TUN port.
+		}}
+		s, err := start(profile, 1500, testLink{}, func() (engine.Port, error) {
+			port := &failingReadPort{failed: failRead, closed: make(chan struct{})}
+			attempts = append(attempts, port)
+			failRead = make(chan struct{})
+			return port, nil
+		}, func() {}, func() bool { return true })
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Stop(1000) })
+		waitState(t, s, "running")
+		synctest.Wait()
+		close(attempts[0].failed)
+		waitState(t, s, "failed")
+		var state sessionState
+		if err := json.Unmarshal([]byte(s.State()), &state); err != nil {
+			t.Fatal(err)
+		}
+		if state.Error != engine.ErrPacketIO.Error() || attempts[0].closes != 1 {
+			t.Fatalf("packet failure: state=%s, close calls=%d", s.State(), attempts[0].closes)
+		}
+		if err := s.UpdateNetwork(1, testLink{}); err != nil {
+			t.Fatal(err)
+		}
+		waitState(t, s, "running")
+		if err := s.Stop(1000); err != nil || len(attempts) != 2 || attempts[1].closes != 1 {
+			t.Fatalf("stop after recovery: err=%v, attempts=%d", err, len(attempts))
+		}
+	})
+}
+
+type failingReadPort struct {
+	failed, closed chan struct{}
+	closes         int
+}
+
+func (p *failingReadPort) ReadPacket([]byte) (int, error) {
+	select {
+	case <-p.failed:
+		return 0, errors.New("packet device read failed")
+	case <-p.closed:
+		return 0, io.EOF
+	}
+}
+
+func (*failingReadPort) WritePacket([]byte) error { return nil }
+
+func (p *failingReadPort) Close() error {
+	p.closes++
+	if p.closes != 1 {
+		return errors.New("duplicate close")
+	}
+	close(p.closed)
+	return nil
 }
 
 func TestStopCancelsStartupAndRetainsOwnerUntilCleanup(t *testing.T) {
@@ -133,7 +198,7 @@ func TestAutoSelectionIgnoresManualProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := probe.Wait(); err != nil {
+	if _, err := probe.AwaitResult(); err != nil {
 		t.Fatal(err)
 	}
 	var state sessionState
@@ -333,7 +398,7 @@ func waitState(t *testing.T, s *Session, status string) {
 		s.mu.Unlock()
 		var state sessionState
 		_ = json.Unmarshal([]byte(s.State()), &state)
-		if state.Status == status {
+		if string(state.Status) == status {
 			return
 		}
 		select {

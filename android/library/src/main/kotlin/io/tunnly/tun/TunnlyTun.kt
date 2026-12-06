@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 package io.tunnly.tun
 
 import android.net.Network
@@ -5,11 +6,11 @@ import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import io.tunnly.tun.nativebridge.mobile.Link
 import io.tunnly.tun.nativebridge.mobile.Mobile
+import io.tunnly.tun.nativebridge.mobile.Probe
 import io.tunnly.tun.nativebridge.mobile.Profile
 import io.tunnly.tun.nativebridge.mobile.Session
-
-typealias TunnelProfile = Profile
-typealias TunnelSession = Session
+import org.json.JSONObject
+import java.io.IOException
 
 /** Profile formats accepted by the native runtime. */
 enum class ProfileKind(internal val wireName: String) {
@@ -17,69 +18,131 @@ enum class ProfileKind(internal val wireName: String) {
     AMNEZIA_WG("awg"),
 }
 
-/**
- * Android implementation of the native physical-network callback.
- *
- * One instance belongs to one [Network] generation: protection, socket binding,
- * and DNS resolution therefore always use the same physical network.
- */
-class AndroidLink(
-    private val vpnService: VpnService,
-    private val network: Network,
-) : Link {
-    override fun protect(fd: Long): Boolean {
-        if (fd !in 0..Int.MAX_VALUE.toLong()) return false
-        return try {
-            vpnService.protect(fd.toInt()) &&
-                ParcelFileDescriptor.fromFd(fd.toInt()).use { descriptor ->
-                    network.bindSocket(descriptor.fileDescriptor)
-                    true
-                }
-        } catch (_: Exception) {
-            false
+data class TunnelNetworkPlan(
+    val addresses: List<String>,
+    val routes: List<String>,
+    val dns: List<String>,
+    val searchDomains: List<String>,
+    val mtu: Int,
+) {
+    internal companion object {
+        fun decode(raw: String): TunnelNetworkPlan {
+            val json = JSONObject(raw)
+            return TunnelNetworkPlan(
+                addresses = json.strings("addresses"),
+                routes = json.strings("routes"),
+                dns = json.strings("dns"),
+                searchDomains = json.strings("searchDomains"),
+                mtu = json.getInt("mtu"),
+            )
         }
-    }
 
-    override fun resolve(host: String): String = try {
-        network.getAllByName(host)
-            .mapNotNull { it.hostAddress }
-            .joinToString(separator = "\n")
-    } catch (_: Exception) {
-        ""
+        private fun JSONObject.strings(name: String): List<String> {
+            val values = getJSONArray(name)
+            return List(values.length(), values::getString)
+        }
     }
 }
 
-/** Android entry points around the generated gomobile API. */
-object TunnlyTun {
-    /** Parses an Xray JSON or AmneziaWG quick-config profile once. */
-    @JvmStatic
-    fun prepare(kind: ProfileKind, raw: String, assets: String = ""): TunnelProfile {
-        require(raw.isNotBlank()) { "Profile is empty" }
-        return Mobile.prepare(kind.wireName, raw, assets)
+class TunnelProfile internal constructor(internal val native: Profile) {
+    /** Xray leaves interface settings to the host; its plan is empty. */
+    val networkPlan: TunnelNetworkPlan = TunnelNetworkPlan.decode(native.networkPlanJSON())
+}
+
+enum class TunnelPhase(internal val wireName: String) {
+    STARTING("starting"),
+    RUNNING("running"),
+    RECOVERING("recovering"),
+    OFFLINE("offline"),
+    STOPPING("stopping"),
+    STOPPED("stopped"),
+    FAILED("failed"),
+}
+
+data class TunnelState(
+    val phase: TunnelPhase,
+    val errorCode: String?,
+    val networkEpoch: Long,
+    val engineGeneration: Long,
+    val selectedOutbound: String?,
+    val autoStatus: String?,
+)
+
+class TunnelSession internal constructor(private val native: Session) {
+    /** RUNNING means the engine started, not that a remote endpoint is reachable. */
+    fun state(): TunnelState {
+        val json = JSONObject(native.state())
+        val status = json.getString("status")
+        return TunnelState(
+            phase = TunnelPhase.entries.first { it.wireName == status },
+            errorCode = json.optString("error").ifEmpty { null },
+            networkEpoch = json.getLong("networkEpoch"),
+            engineGeneration = json.getLong("engineGeneration"),
+            selectedOutbound = json.optString("selectedOutbound").ifEmpty { null },
+            autoStatus = json.optString("autoStatus").ifEmpty { null },
+        )
     }
 
-    /**
-     * Starts a session on the host-owned TUN descriptor.
-     *
-     * The native runtime duplicates [tun]'s descriptor; this facade never detaches
-     * or closes the host descriptor.
-     */
-    @JvmStatic
-    fun start(
-        profile: TunnelProfile,
-        tun: ParcelFileDescriptor,
-        mtu: Int,
-        link: AndroidLink,
-    ): TunnelSession {
-        require(tun.fd >= 0) { "TUN descriptor is closed" }
-        require(mtu > 0) { "MTU must be positive" }
-        return Mobile.startFD(profile, tun.fd.toLong(), mtu.toLong(), link)
-    }
-
-    /** Sends the active physical network generation to the Go-owned session. */
-    @JvmStatic
-    fun updateNetwork(session: TunnelSession, epoch: Long, link: AndroidLink?) {
+    /** Pass null when no physical network is available. Epochs must increase. */
+    fun updateNetwork(epoch: Long, link: AndroidLink?) {
         require(epoch >= 0) { "Network epoch must not be negative" }
-        session.updateNetwork(epoch, link)
+        native.updateNetwork(epoch, link?.native)
     }
+
+    fun probe(tag: String, url: String, expectedStatus: Int = 204, timeoutMs: Long = 3_000): LatencyProbe =
+        LatencyProbe(native.newProbe(tag, url, expectedStatus.toLong(), timeoutMs))
+
+    fun startAuto(balancer: String, url: String, expectedStatus: Int = 204) {
+        native.startAuto(balancer, url, expectedStatus.toLong())
+    }
+
+    fun stopAuto() { native.stopAuto() }
+
+    /** Blocks until native shutdown is confirmed or the deadline expires. Call off the main thread. */
+    fun stop(timeoutMs: Long = 5_000) { native.stop(timeoutMs) }
+}
+
+class LatencyProbe internal constructor(private val native: Probe) {
+    fun cancel() { native.cancel() }
+
+    /** Waits for the bounded probe on the caller's thread; result is in milliseconds. */
+    fun awaitLatencyMs(): Long = native.awaitResult().latencyMs
+}
+
+/** Protection, socket binding, and DNS for a single physical [Network]. */
+class AndroidLink(vpnService: VpnService, network: Network) {
+    internal val native: Link = object : Link {
+        override fun protect(fd: Long): Boolean {
+            if (fd !in 0..Int.MAX_VALUE.toLong()) return false
+            val socket = fd.toInt()
+            return try {
+                if (!vpnService.protect(socket)) return false
+                ParcelFileDescriptor.fromFd(socket).use { network.bindSocket(it.fileDescriptor) }
+                true
+            } catch (_: IOException) {
+                false
+            } catch (_: SecurityException) {
+                false
+            }
+        }
+
+        override fun resolve(host: String): String = try {
+            network.getAllByName(host).mapNotNull { it.hostAddress }.joinToString("\n")
+        } catch (_: IOException) {
+            ""
+        } catch (_: SecurityException) {
+            ""
+        }
+    }
+}
+
+object TunnlyTun {
+    @JvmStatic
+    fun prepare(kind: ProfileKind, raw: String, assets: String = ""): TunnelProfile =
+        TunnelProfile(Mobile.prepare(kind.wireName, raw, assets))
+
+    /** Starts on a duplicate of the original [tun]; the caller keeps its descriptor. */
+    @JvmStatic
+    fun start(profile: TunnelProfile, tun: ParcelFileDescriptor, mtu: Int, link: AndroidLink): TunnelSession =
+        TunnelSession(Mobile.startFD(profile.native, tun.fd.toLong(), mtu.toLong(), link.native))
 }

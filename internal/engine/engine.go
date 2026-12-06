@@ -10,6 +10,7 @@ import (
 var (
 	ErrConfig      = errors.New("CONFIG_INVALID")
 	ErrStart       = errors.New("ENGINE_START_FAILED")
+	ErrPacketIO    = errors.New("PACKET_IO_FAILED")
 	ErrUnsupported = errors.New("UNSUPPORTED")
 	ErrUnderlay    = errors.New("UNDERLAY_FAILED")
 	ErrBusy        = errors.New("BUSY")

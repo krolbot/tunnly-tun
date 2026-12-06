@@ -49,19 +49,22 @@ final class TunnelProvider: NEPacketTunnelProvider {
 
     private func beginStart(_ completion: @escaping (Error?) -> Void) {
         do {
-            guard pendingStart == nil, session.state() == nil else { throw TunnelCoreError.alreadyStarted }
+            guard pendingStart == nil, !session.isStarted else { throw TunnelCoreError.alreadyStarted }
             stopping = false
             let configuration = try ImportedTunnelStore.load()
+            guard let kind = TunnelProfileKind(rawValue: configuration.kind) else {
+                throw ProviderError.unsupportedProfile
+            }
             let profile = try TunnelCore.prepare(
-                kind: configuration.kind,
+                kind: kind,
                 raw: configuration.raw,
                 assets: configuration.assets ?? ""
             )
             let plan: TunnelNetworkPlan
-            if configuration.kind == "xray", let hostPlan = configuration.interfacePlan {
+            if kind == .xray, let hostPlan = configuration.interfacePlan {
                 plan = TunnelNetworkPlan(addresses: hostPlan.addresses, routes: hostPlan.routes, dns: hostPlan.dns, mtu: hostPlan.mtu)
             } else {
-                plan = try profile.networkPlan()
+                plan = profile.networkPlan
             }
             let settings = try TunnelSettings.make(from: plan)
             let pending = PendingStart(profile: profile, mtu: plan.mtu, completion: completion)
@@ -100,7 +103,7 @@ final class TunnelProvider: NEPacketTunnelProvider {
 
     private func networkDidChange(epoch: Int64, link: ProviderLink?) {
         guard !stopping else { return }
-        if session.state() != nil {
+        if session.isStarted {
             do {
                 try session.updateNetwork(epoch: epoch, link: link)
             } catch {
@@ -129,21 +132,15 @@ final class TunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private struct StartupState: Decodable {
-        let status: String
-        let error: String?
-    }
-
     private func checkStartup(_ id: UUID) {
         guard pendingStart?.id == id else { return }
-        guard let json = session.state(),
-              let state = try? JSONDecoder().decode(StartupState.self, from: Data(json.utf8)) else {
+        guard let state = try? session.state() else {
             failStart(ProviderError.invalidState)
             return
         }
         switch state.status {
-        case "running": completePending(nil)
-        case "failed": failStart(TunnelCoreError.bridge(state.error ?? "Engine start failed."))
+        case .running: completePending(nil)
+        case .failed: failStart(TunnelCoreError.bridge(state.error ?? "Engine start failed."))
         default:
             lifecycleQueue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
                 self?.checkStartup(id)
@@ -174,6 +171,7 @@ private enum ProviderError: LocalizedError {
     case noUsableNetwork
     case startTimeout
     case invalidState
+    case unsupportedProfile
 
     var errorDescription: String? {
         switch self {
@@ -185,6 +183,8 @@ private enum ProviderError: LocalizedError {
             return "The tunnel did not start in time."
         case .invalidState:
             return "The tunnel returned an invalid state."
+        case .unsupportedProfile:
+            return "The tunnel profile format is not supported."
         }
     }
 }

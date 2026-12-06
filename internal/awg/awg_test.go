@@ -111,11 +111,8 @@ func TestStartBindFailureClosesAttemptPort(t *testing.T) {
 		t.Fatal(err)
 	}
 	port := &fakePort{closed: make(chan struct{})}
-	old := newBind
 	bind := &fakeBind{openErr: errors.New("bind failed")}
-	newBind = func(engine.Underlay) conn.Bind { return bind }
-	defer func() { newBind = old }()
-	runtime, err := profile.Start(context.Background(), port, fakeUnderlay{}, 0)
+	runtime, err := profile.start(context.Background(), port, fakeUnderlay{}, 0, bind)
 	if runtime != nil || !errors.Is(err, engine.ErrStart) {
 		t.Fatalf("Start = (%v, %v)", runtime, err)
 	}

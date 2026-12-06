@@ -3,6 +3,7 @@ package xray
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -42,9 +43,6 @@ type Profile struct {
 	assets    string
 	inbound   inbound
 	balancers map[string][]string
-
-	mu      sync.Mutex
-	runtime *Runtime
 }
 
 type inbound struct {
@@ -105,7 +103,6 @@ func Prepare(raw, assets string) (*Profile, error) {
 	}
 
 	var meta inbound
-	kept := make([]json.RawMessage, 0, len(profile.Inbounds))
 	for _, rawInboundJSON := range profile.Inbounds {
 		var item rawInbound
 		if json.Unmarshal(rawInboundJSON, &item) != nil {
@@ -126,11 +123,9 @@ func Prepare(raw, assets string) (*Profile, error) {
 	if meta.tag == "" {
 		return nil, configError("TUN inbound missing")
 	}
-	encodedInbounds, err := json.Marshal(kept)
-	if err != nil {
-		return nil, configError("invalid JSON")
-	}
-	document["inbounds"] = encodedInbounds
+	// Xray's TUN inbound would open its own device. Only the packet stack below
+	// should run when a host already owns the interface.
+	document["inbounds"] = json.RawMessage(`[]`)
 	for _, key := range []string{"api", "reverse", "metrics"} {
 		if len(document[key]) > 0 && string(document[key]) != "null" {
 			return nil, unsupported("server feature")
@@ -352,36 +347,28 @@ func (p *Profile) Start(ctx context.Context, port engine.Port, underlay engine.U
 		return nil, err
 	}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.runtime != nil && !p.runtime.closed.Load() {
-		return nil, engine.ErrBusy
-	}
 	runtimeCtx, cancel := context.WithCancel(ctx)
 	runtime := &Runtime{profile: p, port: port, underlay: underlay, inbound: p.inbound, ctx: runtimeCtx, cancel: cancel}
 	if !owner.CompareAndSwap(nil, runtime) {
 		cancel()
-		current := owner.Load()
-		if current != nil && current.err != nil {
-			return current, current.err
-		}
 		return nil, engine.ErrBusy
 	}
 	if err := runtime.setAssets(p.assets); err != nil {
-		runtime.cancel()
-		owner.CompareAndSwap(runtime, nil)
-		return nil, err
+		return runtime.startFailure(err)
 	}
 
-	instance, err := core.StartInstance("json", p.raw)
+	config, err := core.LoadConfig("json", bytes.NewReader(p.raw))
 	if err != nil {
-		runtime.cancel()
-		runtime.restoreAssets()
-		owner.CompareAndSwap(runtime, nil)
-		return nil, fmt.Errorf("%w: Xray configuration", engine.ErrStart)
+		return runtime.startFailure(configError("Xray configuration"))
 	}
-	runtime.instance = instance
-	stack, err := tun.NewStack(ctx, tun.StackOptions{
+	runtime.instance, err = core.NewWithContext(runtimeCtx, config)
+	if err != nil {
+		return runtime.startFailure(fmt.Errorf("%w: Xray initialization", engine.ErrStart))
+	}
+	if err := runtime.instance.Start(); err != nil {
+		return runtime.startFailure(fmt.Errorf("%w: Xray start", engine.ErrStart))
+	}
+	stack, err := tun.NewStack(runtimeCtx, tun.StackOptions{
 		Tun:       &packetPort{port: port},
 		MTU:       uint32(mtu),
 		Addresses: p.inbound.addresses,
@@ -392,25 +379,16 @@ func (p *Profile) Start(ctx context.Context, port engine.Port, underlay engine.U
 		err = stack.Start()
 	}
 	if err != nil {
-		runtime.cancel()
-		var closeStack error
-		if stack != nil {
-			closeStack = stack.Close()
-		}
-		cleanup := errors.Join(closeStack, instance.Close(), port.Close())
-		runtime.restoreAssets()
-		if cleanup != nil {
-			runtime.closed.Store(true)
-			runtime.err = fmt.Errorf("%w: startup cleanup", engine.ErrUnconfirmed)
-			p.runtime = runtime
-			return runtime, runtime.err
-		}
-		owner.CompareAndSwap(runtime, nil)
-		return nil, fmt.Errorf("%w: packet stack", engine.ErrStart)
+		return runtime.startFailure(fmt.Errorf("%w: packet stack", engine.ErrStart))
 	}
-	runtime.stack = stack
-	p.runtime = runtime
 	return runtime, nil
+}
+
+func (r *Runtime) startFailure(cause error) (*Runtime, error) {
+	if err := r.Close(); err != nil {
+		return r, errors.Join(engine.ErrUnconfirmed, cause)
+	}
+	return nil, cause
 }
 
 func (r *Runtime) setAssets(path string) error {
@@ -453,11 +431,7 @@ func (r *Runtime) Close() error {
 			return
 		}
 		owner.CompareAndSwap(r, nil)
-		r.profile.mu.Lock()
-		if r.profile.runtime == r {
-			r.profile.runtime = nil
-		}
-		r.profile.mu.Unlock()
+
 	})
 	return r.err
 }

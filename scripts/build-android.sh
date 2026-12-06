@@ -8,6 +8,10 @@ native_aar="$root/android/library/libs/tunnly-tun-native.aar"
 mkdir -p "$(dirname -- "$native_aar")" "$root/dist"
 (
     cd "$root"
+    tools=$(mktemp -d)
+    trap 'rm -rf -- "$tools"' EXIT
+    go build -o "$tools/gobind" golang.org/x/mobile/cmd/gobind
+    export PATH="$tools:$PATH"
     go tool gomobile bind \
         -target=android/arm64,android/amd64 \
         -androidapi=29 \

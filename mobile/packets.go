@@ -8,6 +8,37 @@ import (
 	"github.com/krolbot/tunnly-tun/internal/engine"
 )
 
+// A native stack may close the port to wake I/O. The session still owns the
+// underlying handle and must observe the same close result.
+type attemptPort struct {
+	engine.Port
+	failed    chan struct{}
+	failure   sync.Once
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (p *attemptPort) ReadPacket(b []byte) (int, error) {
+	n, err := p.Port.ReadPacket(b)
+	if err != nil {
+		p.failure.Do(func() { close(p.failed) })
+	}
+	return n, err
+}
+
+func (p *attemptPort) WritePacket(b []byte) error {
+	err := p.Port.WritePacket(b)
+	if err != nil {
+		p.failure.Do(func() { close(p.failed) })
+	}
+	return err
+}
+
+func (p *attemptPort) Close() error {
+	p.closeOnce.Do(func() { p.closeErr = p.Port.Close() })
+	return p.closeErr
+}
+
 const queuePackets = 64
 
 type PacketPipe struct {

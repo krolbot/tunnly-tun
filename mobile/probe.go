@@ -25,7 +25,7 @@ type Probe struct {
 type ProbeResult struct{ LatencyMs int64 }
 
 func (p *Probe) Cancel() { p.cancel() }
-func (p *Probe) Wait() (*ProbeResult, error) {
+func (p *Probe) AwaitResult() (*ProbeResult, error) {
 	<-p.done
 	if p.err != nil {
 		return nil, p.err
@@ -80,7 +80,7 @@ func (s *Session) selectorLocked() (*attempt, selector, error) {
 		return nil, nil, engine.ErrStopped
 	}
 	a := s.current
-	if a == nil || s.state.Status != "running" || a.ctx.Err() != nil {
+	if a == nil || s.state.Status != running || a.ctx.Err() != nil {
 		return nil, nil, engine.ErrNoNetwork
 	}
 	r, ok := a.runtime.(selector)
@@ -204,7 +204,7 @@ func (s *Session) autoLoop(ctx context.Context, a *attempt, m *autoConfig, r sel
 func (s *Session) autoUpdate(a *attempt, m *autoConfig, ctx context.Context, tag string, miss error) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.current != a || s.auto != m || ctx.Err() != nil || s.state.Status != "running" {
+	if s.current != a || s.auto != m || ctx.Err() != nil || s.state.Status != running {
 		return false
 	}
 	if tag != "" {

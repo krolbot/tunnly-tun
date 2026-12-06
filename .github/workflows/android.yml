@@ -1,0 +1,37 @@
+name: Android SDK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@7b8cf10d4e4a01d4992d18a89f4d7dc5a3e6d6f4 # v4
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install Android and Gradle tools
+        run: |
+          sdkmanager --install 'platforms;android-35' 'ndk;28.2.13676358'
+          printf 'ANDROID_NDK_HOME=%s/ndk/28.2.13676358\n' "$ANDROID_HOME" >> "$GITHUB_ENV"
+          curl --fail --location --silent --show-error https://services.gradle.org/distributions/gradle-9.5.1-bin.zip -o "$RUNNER_TEMP/gradle.zip"
+          printf '%s  %s\n' bafc141b619ad6350fd975fc903156dd5c151998cc8b058e8c1044ab5f7b031f "$RUNNER_TEMP/gradle.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/gradle-9.5.1/bin" >> "$GITHUB_PATH"
+      - run: scripts/build-android.sh
+      - name: Verify package checksum
+        working-directory: dist
+        run: sha256sum -c tunnly-tun-android.zip.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-sdk-${{ github.sha }}
+          path: |
+            dist/tunnly-tun-android.zip
+            dist/tunnly-tun-android.zip.sha256
+            examples/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

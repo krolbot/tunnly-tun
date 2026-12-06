@@ -33,10 +33,4 @@ type fdPort struct{ f *os.File }
 
 func (p fdPort) ReadPacket(b []byte) (int, error) { return p.f.Read(b) }
 func (p fdPort) WritePacket(b []byte) error       { _, e := p.f.Write(b); return e }
-func (p fdPort) Close() error {
-	e := p.f.Close()
-	if e == os.ErrClosed {
-		return nil
-	}
-	return e
-}
+func (p fdPort) Close() error                     { return p.f.Close() }

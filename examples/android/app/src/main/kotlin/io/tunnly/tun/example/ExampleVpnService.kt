@@ -17,6 +17,7 @@ import android.os.ParcelFileDescriptor
 import io.tunnly.tun.AndroidLink
 import io.tunnly.tun.ProfileKind
 import io.tunnly.tun.TunnlyTun
+import io.tunnly.tun.TunnelNetworkPlan
 import io.tunnly.tun.TunnelSession
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -104,7 +105,7 @@ class ExampleVpnService : VpnService() {
         closeSession()
         try {
             val profile = TunnlyTun.prepare(request.kind, request.rawProfile, request.assets)
-            val plan = VpnPlan.parse(request.interfacePlanJson ?: profile.networkPlanJSON())
+            val plan = request.interfacePlanJson?.let(VpnPlan::parse) ?: VpnPlan.from(profile.networkPlan)
             val network = physicalNetwork ?: currentPhysicalNetwork() ?: error("No physical network")
             physicalNetwork = network
             val descriptor = establish(plan)
@@ -120,7 +121,7 @@ class ExampleVpnService : VpnService() {
 
     private fun useNetwork(network: Network?) {
         physicalNetwork = network
-        nativeSession?.let { TunnlyTun.updateNetwork(it, ++epoch, network?.let { next -> AndroidLink(this, next) }) }
+        nativeSession?.let { it.updateNetwork(++epoch, network?.let { next -> AndroidLink(this, next) }) }
         setUnderlyingNetworks(network?.let { arrayOf(it) })
     }
 
@@ -204,20 +205,27 @@ class ExampleVpnService : VpnService() {
         companion object {
             fun parse(raw: String): VpnPlan {
                 val json = JSONObject(raw)
-                val mtu = json.optInt("mtu", 0)
-                require(mtu in 1..65_535) { "A positive MTU is required" }
+                return from(TunnelNetworkPlan(
+                    addresses = json.strings("addresses"),
+                    routes = json.strings("routes"),
+                    dns = json.strings("dns"),
+                    searchDomains = json.strings("searchDomains"),
+                    mtu = json.getInt("mtu"),
+                ))
+            }
+
+            fun from(plan: TunnelNetworkPlan): VpnPlan {
+                require(plan.mtu in 576..65_535) { "MTU must be between 576 and 65535" }
                 return VpnPlan(
-                    addresses = json.strings("addresses").map(Cidr::parse).also {
+                    addresses = plan.addresses.map(Cidr::parse).also {
                         require(it.isNotEmpty()) { "At least one interface address is required" }
                     },
-                    routes = json.strings("routes").map(Cidr::parse).also {
+                    routes = plan.routes.map(Cidr::parse).also {
                         require(it.isNotEmpty()) { "At least one route is required" }
                     },
-                    dnsServers = json.strings("dns").also { servers ->
-                        servers.forEach { InetAddresses.parseNumericAddress(it) }
-                    },
-                    searchDomains = json.strings("searchDomains"),
-                    mtu = mtu,
+                    dnsServers = plan.dns.onEach { InetAddresses.parseNumericAddress(it) },
+                    searchDomains = plan.searchDomains,
+                    mtu = plan.mtu,
                 )
             }
 

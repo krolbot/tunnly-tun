@@ -113,7 +113,7 @@ func (u underlay) Resolve(ctx context.Context, host string) ([]netip.Addr, error
 
 var owner struct {
 	sync.Mutex
-	active *Session
+	active bool
 }
 
 type attempt struct {
@@ -122,8 +122,20 @@ type attempt struct {
 	wg      sync.WaitGroup
 	runtime engine.Runtime
 }
+type phase string
+
+const (
+	starting   phase = "starting"
+	running    phase = "running"
+	recovering phase = "recovering"
+	offline    phase = "offline"
+	stopping   phase = "stopping"
+	stopped    phase = "stopped"
+	failed     phase = "failed"
+)
+
 type sessionState struct {
-	Status     string `json:"status"`
+	Status     phase  `json:"status"`
 	Error      string `json:"error,omitempty"`
 	Epoch      int64  `json:"networkEpoch"`
 	Engine     int64  `json:"engineGeneration"`
@@ -160,14 +172,14 @@ func start(p *Profile, mtu int, link Link, open func() (engine.Port, error), rel
 		release()
 		return nil, engine.ErrConfig
 	}
-	s := &Session{profile: p, mtu: mtu, link: link, open: open, release: release, changed: make(chan struct{}), signal: make(chan struct{}, 1), done: make(chan struct{}), state: sessionState{Status: "starting"}}
+	s := &Session{profile: p, mtu: mtu, link: link, open: open, release: release, changed: make(chan struct{}), signal: make(chan struct{}, 1), done: make(chan struct{}), state: sessionState{Status: starting}}
 	owner.Lock()
-	if owner.active != nil || !claim() {
+	if owner.active || !claim() {
 		owner.Unlock()
 		release()
 		return nil, engine.ErrBusy
 	}
-	owner.active = s
+	owner.active = true
 	owner.Unlock()
 	go s.run()
 	return s, nil
@@ -194,7 +206,7 @@ func (s *Session) UpdateNetwork(epoch int64, link Link) error {
 		return nil
 	}
 	s.epoch, s.link = epoch, link
-	s.invalidateLocked("recovering")
+	s.invalidateLocked(recovering)
 	return nil
 }
 func (s *Session) Stop(timeoutMs int) error {
@@ -205,7 +217,7 @@ func (s *Session) Stop(timeoutMs int) error {
 	if !s.closing {
 		s.closing = true
 		s.link = nil
-		s.invalidateLocked("stopping")
+		s.invalidateLocked(stopping)
 	}
 	s.mu.Unlock()
 	timer := time.NewTimer(time.Duration(timeoutMs) * time.Millisecond)
@@ -214,7 +226,7 @@ func (s *Session) Stop(timeoutMs int) error {
 	case <-s.done:
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.state.Status != "stopped" {
+		if s.state.Status != stopped {
 			return engine.ErrUnconfirmed
 		}
 		return nil
@@ -222,7 +234,7 @@ func (s *Session) Stop(timeoutMs int) error {
 		return engine.ErrUnconfirmed
 	}
 }
-func (s *Session) invalidateLocked(status string) {
+func (s *Session) invalidateLocked(status phase) {
 	if s.current != nil {
 		s.current.cancel()
 	}
@@ -238,27 +250,34 @@ func (s *Session) invalidateLocked(status string) {
 	s.notifyLocked()
 }
 func (s *Session) notifyLocked() { close(s.changed); s.changed = make(chan struct{}) }
-func (s *Session) publishLocked(status string, err error) {
+func (s *Session) publishLocked(status phase, err error) {
 	s.state.Status = status
 	s.state.Error = code(err)
 	s.notifyLocked()
 }
 
 func (s *Session) run() {
-	defer close(s.done)
+	// Retire our handles even on a failed shutdown, but never admit another
+	// engine unless the first one confirmed that it released its globals.
+	confirmed := false
+	defer func() {
+		s.release()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.profile, s.link, s.open, s.release, s.auto = nil, nil, nil, nil, nil
+		if confirmed {
+			owner.Lock()
+			defer owner.Unlock()
+			owner.active = false
+			s.publishLocked(stopped, nil)
+		}
+		close(s.done)
+	}()
 	for {
 		s.mu.Lock()
 		if s.closing {
 			s.mu.Unlock()
-			s.release()
-			owner.Lock()
-			if owner.active == s {
-				owner.active = nil
-			}
-			owner.Unlock()
-			s.mu.Lock()
-			s.publishLocked("stopped", nil)
-			s.mu.Unlock()
+			confirmed = true
 			return
 		}
 		select {
@@ -267,7 +286,7 @@ func (s *Session) run() {
 		}
 		epoch, link := s.epoch, s.link
 		if link == nil {
-			s.publishLocked("offline", engine.ErrNoNetwork)
+			s.publishLocked(offline, engine.ErrNoNetwork)
 			s.mu.Unlock()
 			<-s.signal
 			continue
@@ -276,10 +295,12 @@ func (s *Session) run() {
 		a := &attempt{ctx: ctx, cancel: cancel}
 		s.current = a
 		s.state.Engine++
-		s.publishLocked("starting", nil)
+		s.publishLocked(starting, nil)
 		s.mu.Unlock()
-		port, err := s.open()
+		rawPort, err := s.open()
+		var port *attemptPort
 		if err == nil {
+			port = &attemptPort{Port: rawPort, failed: make(chan struct{})}
 			a.runtime, err = s.profile.start(ctx, port, underlay{ctx, link, func() {
 				s.mu.Lock()
 				if s.current == a && a.ctx.Err() == nil {
@@ -289,10 +310,17 @@ func (s *Session) run() {
 				s.mu.Unlock()
 			}}, s.mtu)
 		}
+		if err == nil && port != nil {
+			select {
+			case <-port.failed:
+				err = engine.ErrPacketIO
+			default:
+			}
+		}
 		s.mu.Lock()
 		live := !s.closing && s.epoch == epoch && ctx.Err() == nil
 		if live && err == nil && a.runtime != nil {
-			s.publishLocked("running", nil)
+			s.publishLocked(running, nil)
 			s.launchAutoLocked(a)
 		}
 		if live && err == nil && a.runtime == nil {
@@ -300,22 +328,26 @@ func (s *Session) run() {
 		}
 		s.mu.Unlock()
 		if live && err == nil {
-			<-ctx.Done()
+			select {
+			case <-ctx.Done():
+			case <-port.failed:
+				err = engine.ErrPacketIO
+			}
 		}
 		cancel()
-		a.wg.Wait()
 		var cleanup error
-		if a.runtime != nil {
-			cleanup = a.runtime.Close()
-		}
 		if port != nil {
-			cleanup = errors.Join(cleanup, port.Close())
+			cleanup = port.Close()
+		}
+		a.wg.Wait()
+		if a.runtime != nil {
+			cleanup = errors.Join(cleanup, a.runtime.Close())
 		}
 		s.mu.Lock()
 		s.current = nil
 		if cleanup != nil || errors.Is(err, engine.ErrUnconfirmed) {
 			s.closing = true
-			s.publishLocked("failed", engine.ErrUnconfirmed)
+			s.publishLocked(failed, engine.ErrUnconfirmed)
 			s.mu.Unlock()
 			return
 		}
@@ -323,7 +355,7 @@ func (s *Session) run() {
 			s.mu.Unlock()
 			continue
 		}
-		s.publishLocked("failed", err)
+		s.publishLocked(failed, err)
 		s.mu.Unlock()
 		<-s.signal
 	}
@@ -333,7 +365,7 @@ func code(err error) string {
 	if err == nil {
 		return ""
 	}
-	for _, e := range []error{engine.ErrConfig, engine.ErrStart, engine.ErrUnsupported, engine.ErrUnderlay, engine.ErrBusy, engine.ErrStopped, engine.ErrUnconfirmed, engine.ErrNoNetwork, engine.ErrTimeout, engine.ErrCancelled, engine.ErrProbe, engine.ErrNoCandidate} {
+	for _, e := range []error{engine.ErrConfig, engine.ErrStart, engine.ErrPacketIO, engine.ErrUnsupported, engine.ErrUnderlay, engine.ErrBusy, engine.ErrStopped, engine.ErrUnconfirmed, engine.ErrNoNetwork, engine.ErrTimeout, engine.ErrCancelled, engine.ErrProbe, engine.ErrNoCandidate} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}

@@ -13,6 +13,7 @@ public enum TunnelCoreError: LocalizedError {
     case bridge(String)
     case notRunning
     case alreadyStarted
+    case invalidStopTimeout
 
     public var errorDescription: String? {
         switch self {
@@ -22,17 +23,15 @@ public enum TunnelCoreError: LocalizedError {
             return "No tunnel session is running."
         case .alreadyStarted:
             return "A tunnel session is already started."
+        case .invalidStopTimeout:
+            return "The stop timeout must be between 1 and 120000 milliseconds."
         }
     }
 }
 
 public struct PreparedTunnelProfile {
     fileprivate let value: TTMobileProfile
-    public let networkPlanJSON: String
-
-    public func networkPlan() throws -> TunnelNetworkPlan {
-        try JSONDecoder().decode(TunnelNetworkPlan.self, from: Data(networkPlanJSON.utf8))
-    }
+    public let networkPlan: TunnelNetworkPlan
 }
 
 public struct TunnelNetworkPlan: Decodable {
@@ -42,9 +41,6 @@ public struct TunnelNetworkPlan: Decodable {
     public let searchDomains: [String]
     public let mtu: Int
 
-    private enum CodingKeys: String, CodingKey {
-        case addresses, routes, dns, searchDomains, mtu
-    }
 
     public init(addresses: [String], routes: [String], dns: [String], searchDomains: [String] = [], mtu: Int) {
         self.addresses = addresses
@@ -54,27 +50,40 @@ public struct TunnelNetworkPlan: Decodable {
         self.mtu = mtu
     }
 
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        addresses = try container.decodeIfPresent([String].self, forKey: .addresses) ?? []
-        routes = try container.decodeIfPresent([String].self, forKey: .routes) ?? []
-        dns = try container.decodeIfPresent([String].self, forKey: .dns) ?? []
-        searchDomains = try container.decodeIfPresent([String].self, forKey: .searchDomains) ?? []
-        mtu = try container.decodeIfPresent(Int.self, forKey: .mtu) ?? 0
-    }
+
+}
+
+public enum TunnelProfileKind: String {
+    case xray
+    case amneziaWG = "awg"
 }
 
 public enum TunnelCore {
-    public static func prepare(kind: String, raw: String, assets: String = "") throws -> PreparedTunnelProfile {
+    public static func prepare(kind: TunnelProfileKind, raw: String, assets: String = "") throws -> PreparedTunnelProfile {
         var error: NSError?
-        guard let profile = TTMobilePrepare(kind, raw, assets, &error) else {
+        guard let profile = TTMobilePrepare(kind.rawValue, raw, assets, &error) else {
             throw bridgeError(error)
         }
-        return PreparedTunnelProfile(value: profile, networkPlanJSON: profile.networkPlanJSON())
+        let plan = try JSONDecoder().decode(TunnelNetworkPlan.self, from: Data(profile.networkPlanJSON().utf8))
+        return PreparedTunnelProfile(value: profile, networkPlan: plan)
     }
 }
 
-/// Combines the public Go lifecycle with the platform-owned packet-flow adapter.
+public enum TunnelPhase: String, Decodable {
+    case starting, running, recovering, offline, stopping, stopped, failed
+}
+
+public struct TunnelState: Decodable {
+    /// `running` means the engine started, not that a remote endpoint is reachable.
+    public let status: TunnelPhase
+    public let error: String?
+    public let networkEpoch: Int64
+    public let engineGeneration: Int64
+    public let selectedOutbound: String?
+    public let autoStatus: String?
+}
+
+/// Keep one session wrapper per packet flow and call it from a serial lifecycle queue.
 public final class TunnelSession {
     private let adapter: PacketFlowAdapter
     private var pipe: TTMobilePacketPipe?
@@ -109,12 +118,15 @@ public final class TunnelSession {
         adapter.attach(pipe: pipe)
     }
 
-    public func state() -> String? {
-        value?.state()
+    public var isStarted: Bool { value != nil }
+
+    public func state() throws -> TunnelState {
+        guard let value else { throw TunnelCoreError.notRunning }
+        return try JSONDecoder().decode(TunnelState.self, from: Data(value.state().utf8))
     }
 
     public func updateNetwork(epoch: Int64, link: ProviderLink?) throws {
-        guard let value else { return }
+        guard let value else { throw TunnelCoreError.notRunning }
         try value.updateNetwork(epoch, link: link.map(NativeLink.init))
     }
 
@@ -130,14 +142,14 @@ public final class TunnelSession {
 
     public func stopAuto() throws { try value?.stopAuto() }
 
-    /// Detaches system delivery first; Go closes the pipe and unblocks its writer.
+    /// Stop from the lifecycle queue, not the main thread. A timeout can be retried.
     public func stop(timeoutMs: Int = 5_000) throws {
+        guard (1...120_000).contains(timeoutMs) else { throw TunnelCoreError.invalidStopTimeout }
         guard let value else { return }
         adapter.detach()
-        pipe?.close()
+        defer { pipe?.close(); pipe = nil }
         try value.stop(timeoutMs)
         self.value = nil
-        pipe = nil
     }
 }
 
@@ -146,7 +158,7 @@ public final class LatencyProbe {
     fileprivate init(_ value: TTMobileProbe) { self.value = value }
     public func cancel() { value.cancel() }
     /// Call on a background worker; this waits for the bounded probe.
-    public func wait() throws -> Int64 { try value.wait().latencyMs }
+    public func wait() throws -> Int64 { try value.awaitResult().latencyMs }
 }
 
 private func bridgeError(_ error: NSError?) -> Error {
