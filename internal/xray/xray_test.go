@@ -23,13 +23,16 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/krolbot/tunnly-tun/internal/engine"
 	"github.com/xtls/xray-core/common/net/cnc"
+	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/transport/pipe"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestPrepareStartProbeAndOverride(t *testing.T) {
@@ -286,7 +289,11 @@ func TestPacketStackRoutesTaggedTCPAndUDP(t *testing.T) {
 		}
 	}()
 
-	profile, err := Prepare(packetProfile(b.String()), "")
+	raw := strings.Replace(packetProfile(b.String()), `"settings":{"gateway":["10.0.0.1"]}`,
+		`"settings":{"gateway":["10.0.0.1"]},"sniffing":{"enabled":true,"destOverride":["http"],"routeOnly":true}`, 1)
+	raw = strings.Replace(raw, `"rules":[`, `"rules":[{"type":"field","inboundTag":["required-tun-tag"],"network":"tcp","domain":["full:packet.test"],"outboundTag":"packet-a"},`, 1)
+	raw = strings.Replace(raw, `"balancerTag":"balance"`, `"network":"udp","balancerTag":"balance"`, 1)
+	profile, err := Prepare(raw, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,6 +356,80 @@ func TestPacketStackRoutesTaggedTCPAndUDP(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertUDP(43003, "B:request")
+}
+
+func TestPacketStackUsesRoutingScript(t *testing.T) {
+	address := testHostAddress(t)
+	echo := udpEcho(t, address, "script:")
+	assets := t.TempDir()
+	path := filepath.Join(assets, "route.lua")
+	if err := os.WriteFile(path, []byte(`
+function HandleRoute(ctx, inboundTag)
+    if inboundTag == "required-tun-tag" then return "packet-b" end
+end`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, _ := strings.Cut(packetProfile(echo.String()), `"routing":`)
+	profile, err := Prepare(raw+fmt.Sprintf(`"routing":{"script":%q}}`, path), assets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := newPacketTestPort()
+	runtime, err := profile.Start(context.Background(), port, &testUnderlay{}, 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+	const clientPort = 43004
+	port.in <- ipv4Packet(netip.MustParseAddr("10.0.0.2"), address, 17, udpSegment(clientPort, 53, []byte("request")))
+	packet := waitPacket(t, port, func(packet []byte) bool {
+		protocol, payload, ok := ipv4Payload(packet)
+		return ok && protocol == 17 && len(payload) >= 8 && binary.BigEndian.Uint16(payload[2:4]) == clientPort
+	})
+	_, payload, _ := ipv4Payload(packet)
+	if string(payload[8:]) != "script:request" {
+		t.Fatalf("unexpected scripted route: %q", payload[8:])
+	}
+}
+
+func TestXrayRoutedDNS(t *testing.T) {
+	server, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(testHostAddress(t), 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	const domain = "test.invalid"
+	want := [4]byte{198, 51, 100, 17}
+	go func() {
+		var b [512]byte
+		n, from, err := server.ReadFromUDPAddrPort(b[:])
+		var msg dnsmessage.Message
+		if err != nil || msg.Unpack(b[:n]) != nil || len(msg.Questions) != 1 || msg.Questions[0].Name.String() != domain+"." {
+			return
+		}
+		q := msg.Questions[0]
+		msg.Response, msg.RecursionAvailable = true, true
+		msg.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: q.Name, Class: q.Class, TTL: 30}, Body: &dnsmessage.AResource{A: want}}}
+		if response, err := msg.Pack(); err == nil {
+			_, _ = server.WriteToUDPAddrPort(response, from)
+		}
+	}()
+	// The resolver's configured IP is unreachable; its own inbound tag redirects it to the fixture.
+	raw := strings.Replace(packetProfile(server.LocalAddr().String()), `"servers":["192.0.2.53"]`, `"servers":["192.0.2.53"],"tag":"test-dns"`, 1)
+	raw = strings.Replace(raw, `"rules":[`, `"rules":[{"type":"field","inboundTag":["test-dns"],"outboundTag":"packet-b"},`, 1)
+	p, err := Prepare(raw, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := p.Start(context.Background(), newPacketTestPort(), &testUnderlay{}, 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	ips, _, err := r.instance.GetFeature(dns.ClientType()).(dns.Client).LookupIP(domain, dns.IPOption{IPv4Enable: true})
+	if err != nil || len(ips) != 1 || !bytes.Equal(ips[0].To4(), want[:]) {
+		t.Fatalf("routed DNS response: %v, %v", ips, err)
+	}
 }
 
 func udpEcho(t *testing.T, address netip.Addr, label string) netip.AddrPort {

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/krolbot/tunnly-tun/internal/engine"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
@@ -330,6 +331,14 @@ func parseInbound(item rawInbound) (inbound, error) {
 // Plan is empty because Xray has no host interface addresses or routes.
 func (p *Profile) Plan() engine.NetworkPlan { return engine.NetworkPlan{} }
 
+type packetContextConfig struct{}
+
+func init() {
+	common.Must(common.RegisterConfig(packetContextConfig{}, func(ctx context.Context, _ interface{}) (interface{}, error) {
+		return ctx, nil
+	}))
+}
+
 // Runtime is the one active instance for a prepared profile.
 type Runtime struct {
 	profile  *Profile
@@ -448,12 +457,17 @@ func (p *Profile) Start(ctx context.Context, port engine.Port, underlay engine.U
 	if err := runtime.instance.Start(); err != nil {
 		return runtime.startFailure(fmt.Errorf("%w: Xray start", engine.ErrStart))
 	}
+	// Like a native inbound, the packet handler needs the instance context for sniffing.
+	packetContext, err := core.CreateObject(runtime.instance, packetContextConfig{})
+	if err != nil {
+		return runtime.startFailure(engine.ErrStart)
+	}
 	stack, err := tun.NewStack(runtimeCtx, tun.StackOptions{
 		Tun:       &packetPort{port: port},
 		MTU:       uint32(mtu),
 		Addresses: p.inbound.addresses,
 		Remote:    true,
-	}, &packetHandler{runtime: runtime})
+	}, &packetHandler{runtime: runtime, ctx: packetContext.(context.Context)})
 	runtime.stack = stack
 	if err == nil {
 		err = stack.Start()
@@ -655,7 +669,10 @@ func (p *packetPort) WritePacket(header, payload []byte) error {
 	return p.port.WritePacket(packet)
 }
 
-type packetHandler struct{ runtime *Runtime }
+type packetHandler struct {
+	runtime *Runtime
+	ctx     context.Context
+}
 
 func (h *packetHandler) HandleConnection(connection xnet.Conn, destination xnet.Destination) {
 	h.runtime.handlerMu.Lock()
@@ -669,7 +686,7 @@ func (h *packetHandler) HandleConnection(connection xnet.Conn, destination xnet.
 	defer h.runtime.workers.Done()
 	defer connection.Close()
 
-	ctx := session.ContextWithInbound(h.runtime.ctx, &session.Inbound{
+	ctx := session.ContextWithInbound(h.ctx, &session.Inbound{
 		Name:          "tun",
 		Tag:           h.runtime.inbound.tag,
 		CanSpliceCopy: 3,

@@ -9,7 +9,7 @@
 | TUN inbound | One tagged inbound; literal IPv4/IPv6 `settings.gateway`; host owns the system TUN |
 | Outbounds | `freedom`, `blackhole`, `dns`, `vless`, `vmess`, `trojan`, `shadowsocks`, `socks`, `http` |
 | Transport validation | `raw`/`tcp`, `ws`/`websocket`, and `httpupgrade`; explicit source address, interface and routing-mark overrides are rejected |
-| Routing | Xray routing rules, tagged direct outbounds, one balancer candidate set and override |
+| Routing | Xray routing rules or a host-provided `.lua` routing script; tagged direct outbounds and one balancer candidate set referenced by a matching routing rule |
 | DNS | Non-empty `dns.servers`: literal IPs for UDP; `tcp`, `https`, or `h2c` URLs with literal IP hosts; `fakedns` when configured. Xray retains its DNS routing rules. |
 | Sniffing | `enabled`, `destOverride`, `metadataOnly`, `routeOnly`; exclusion lists are rejected |
 | Probe | One TLS-verified HTTPS GET through an exact existing outbound tag; expected status only, redirects fail |
