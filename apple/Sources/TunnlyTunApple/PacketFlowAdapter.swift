@@ -105,9 +105,11 @@ final class PacketFlowAdapter {
                 let family = ipFamily(for: packet)
                 if let family, flow.writePackets([packet], withProtocols: [family]) { return true }
                 recipient = nil
-                pipe = nil
                 expected.pipe.close()
-                failureQueue.async { self.onFailure(family == nil ? .invalidOutputPacket : .writeRejected) }
+                failureQueue.async {
+                    guard self.stateQueue.sync(execute: { self.pipe === expected.pipe }) else { return }
+                    self.onFailure(family == nil ? .invalidOutputPacket : .writeRejected)
+                }
                 return false
             }
             if !written { return }

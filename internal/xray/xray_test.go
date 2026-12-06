@@ -90,6 +90,9 @@ func TestPrepareStartProbeAndOverride(t *testing.T) {
 	if latency < 0 {
 		t.Fatalf("negative latency: %v", latency)
 	}
+	if _, err := runtime.Probe(context.Background(), "out-b", url, http.StatusNoContent); !errors.Is(err, engine.ErrProbe) {
+		t.Fatalf("blocked outbound fell back: %v", err)
+	}
 	probeCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	_, err = runtime.Probe(probeCtx, "direct", "https://"+listener.Addr().String()+"/hold", http.StatusNoContent)
@@ -375,7 +378,7 @@ func testProfile() string {
 		"outbounds":[
 			{"protocol":"freedom","tag":"direct"},
 			{"protocol":"freedom","tag":"out-a"},
-			{"protocol":"freedom","tag":"out-b"}
+			{"protocol":"blackhole","tag":"out-b"}
 		],
 		"routing":{
 			"balancers":[{"tag":"balance","selector":["out-"]}],

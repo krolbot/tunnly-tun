@@ -39,7 +39,7 @@ private struct ContentView: View {
         do {
             guard let url = try result.get().first else { return }
             guard url.startAccessingSecurityScopedResource() else {
-                throw CocoaError(.fileNoPermission)
+                throw CocoaError(.fileReadNoPermission)
             }
             defer { url.stopAccessingSecurityScopedResource() }
             let configuration = try JSONDecoder().decode(

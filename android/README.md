@@ -33,5 +33,7 @@ bindings, and native ABIs in one AAR. The independent host in
 `examples/android` consumes only that ready AAR. Use `dist/tunnly-tun-android.zip` and its `.sha256` for distribution; the ZIP includes the AAR and the license inventory.
 
 The script binds Android arm64 and amd64, packages the combined AAR, and builds
-the independent host. Android SDK/NDK installation and artifact publication
-belong to the packaging job.
+the independent host. On Woodpecker, activate this repository and run a manual
+pipeline on `main` (`android-sdk` in `.woodpecker/android.yml`). The workflow
+verifies `dist/tunnly-tun-android.zip.sha256` in its workspace; retain the ZIP
+and checksum through your CI artifact storage. It does not publish a release.

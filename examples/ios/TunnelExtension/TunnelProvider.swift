@@ -5,13 +5,18 @@ import TunnlyTunApple
 
 final class TunnelProvider: NEPacketTunnelProvider {
     private struct PendingStart {
+        let id = UUID()
         let profile: PreparedTunnelProfile
         let mtu: Int
         let completion: (Error?) -> Void
     }
 
     private let lifecycleQueue = DispatchQueue(label: "com.tunnly.tun.provider.lifecycle")
-    private var session: TunnelSession?
+    private lazy var session = TunnelSession(
+        packetFlow: packetFlow,
+        failureQueue: lifecycleQueue,
+        onPacketFlowFailure: { [weak self] error in self?.cancelTunnelWithError(error) }
+    )
     private var underlay: ProviderOwnedUnderlay?
     private var pendingStart: PendingStart?
     private var stopping = false
@@ -33,17 +38,17 @@ final class TunnelProvider: NEPacketTunnelProvider {
             self.underlay = nil
             self.completePending(ProviderError.cancelled)
             do {
-                try self.session?.stop()
+                try self.session.stop()
             } catch {
                 self.cancelTunnelWithError(error)
             }
-            self.session = nil
             completionHandler()
         }
     }
 
     private func beginStart(_ completion: @escaping (Error?) -> Void) {
         do {
+            guard pendingStart == nil, session.state() == nil else { throw TunnelCoreError.alreadyStarted }
             stopping = false
             let configuration = try ImportedTunnelStore.load()
             let profile = try TunnelCore.prepare(
@@ -58,11 +63,12 @@ final class TunnelProvider: NEPacketTunnelProvider {
                 plan = try profile.networkPlan()
             }
             let settings = try TunnelSettings.make(from: plan)
-            pendingStart = PendingStart(profile: profile, mtu: plan.mtu, completion: completion)
+            let pending = PendingStart(profile: profile, mtu: plan.mtu, completion: completion)
+            pendingStart = pending
 
             setTunnelNetworkSettings(settings) { [weak self] error in
                 self?.lifecycleQueue.async {
-                    guard let self, self.pendingStart != nil else { return }
+                    guard let self, self.pendingStart?.id == pending.id else { return }
                     guard error == nil else {
                         self.completePending(error)
                         return
@@ -73,9 +79,10 @@ final class TunnelProvider: NEPacketTunnelProvider {
                     }
                     let underlay = ProviderOwnedUnderlay()
                     self.underlay = underlay
-                    underlay.start { [weak self] epoch, link in
-                        self?.lifecycleQueue.async {
-                            self?.networkDidChange(epoch: epoch, link: link)
+                    underlay.start { [weak self, weak underlay] epoch, link in
+                        self?.lifecycleQueue.async { [weak self, weak underlay] in
+                            guard let self, let underlay, self.underlay === underlay else { return }
+                            self.networkDidChange(epoch: epoch, link: link)
                         }
                     }
                 }
@@ -87,7 +94,7 @@ final class TunnelProvider: NEPacketTunnelProvider {
 
     private func networkDidChange(epoch: Int64, link: ProviderLink?) {
         guard !stopping else { return }
-        if let session {
+        if session.state() != nil {
             do {
                 try session.updateNetwork(epoch: epoch, link: link)
             } catch {
@@ -104,15 +111,8 @@ final class TunnelProvider: NEPacketTunnelProvider {
             return
         }
 
-        let session = TunnelSession(
-            packetFlow: packetFlow,
-            onPacketFlowFailure: { [weak self] error in
-                self?.cancelTunnelWithError(error)
-            }
-        )
         do {
             try session.start(profile: pendingStart.profile, mtu: pendingStart.mtu, link: link)
-            self.session = session
             completePending(nil)
         } catch {
             underlay?.stop()
