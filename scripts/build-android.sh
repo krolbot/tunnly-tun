@@ -19,6 +19,7 @@ mkdir -p "$(dirname -- "$native_aar")" "$root/dist"
         -o "$native_aar" \
         ./mobile
 )
-gradle -p "$root/android" :library:packageReleaseAar
+gradle -p "$root/android" :library:bundleReleaseAar
+cp "$root/android/library/build/outputs/aar/library-release.aar" "$root/dist/tunnly-tun-android.aar"
 gradle -p "$root/examples/android" :app:assembleDebug
 python3 "$root/scripts/package-sdk.py" android

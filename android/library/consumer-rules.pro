@@ -1,2 +1,3 @@
-# The generated gomobile API is reached from the public Kotlin facade.
+# JNI looks up the generated bridge and gomobile runtime by name.
+-keep class go.** { *; }
 -keep class io.tunnly.tun.nativebridge.** { *; }

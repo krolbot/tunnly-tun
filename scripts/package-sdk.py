@@ -43,10 +43,14 @@ def verify_android(artifact):
         native = {n for n in aar.namelist() if n.startswith("jni/") and n.endswith(".so")}
         if native != {f"jni/{abi}/libgojni.so" for abi in ("arm64-v8a", "x86_64")}:
             raise ValueError(f"Unexpected native entries: {native}")
-        with aar.open("classes.jar") as stream, zipfile.ZipFile(stream) as jar:
-            expected = {"io/tunnly/tun/TunnlyTun.class", "io/tunnly/tun/nativebridge/mobile/Mobile.class"}
-            if not expected.issubset(jar.namelist()):
-                raise ValueError("Missing SDK facade or binding classes")
+        classes = set()
+        for name in aar.namelist():
+            if name == "classes.jar" or (name.startswith("libs/") and name.endswith(".jar")):
+                with aar.open(name) as stream, zipfile.ZipFile(stream) as jar:
+                    classes.update(jar.namelist())
+        expected = {"io/tunnly/tun/TunnlyTun.class", "io/tunnly/tun/nativebridge/mobile/Mobile.class", "go/Seq.class"}
+        if missing := expected - classes:
+            raise ValueError(f"Missing Android SDK classes: {missing}")
 
 
 def main():
