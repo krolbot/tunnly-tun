@@ -25,6 +25,8 @@ jobs:
           git archive HEAD examples/ios | tar -xf - -C "$consumer"
           cp -R dist/TunnlyTunApple.xcframework "$consumer/examples/ios/Frameworks/"
           cd "$consumer/examples/ios"
+          xcrun --sdk macosx swiftc Shared/ImportedTunnelConfiguration.swift Tests/DiagnosticsCheck.swift -o "$consumer/diagnostics-check"
+          "$consumer/diagnostics-check"
           xcodegen generate
           xcodebuild -project TunnlyTunHost.xcodeproj -scheme Host -configuration Release -sdk iphoneos -archivePath "$RUNNER_TEMP/TunnlyTunHost.xcarchive" archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -13,6 +13,23 @@ struct ImportedTunnelConfiguration: Codable {
     let raw: String
     let assets: String?
     let interfacePlan: SampleInterfacePlan?
+    let diagnostics: SampleDiagnostics?
+}
+
+struct SampleDiagnostics: Codable {
+    let url: String
+    let expectedStatus: Int?
+    let tag: String?
+    let balancer: String?
+}
+
+enum DiagnosticCommand: String {
+    case state, startAuto, stopAuto, probe, cancelProbe
+
+    init?(message: Data) {
+        guard message.count <= 16, let name = String(data: message, encoding: .utf8) else { return nil }
+        self.init(rawValue: name)
+    }
 }
 
 enum ImportedTunnelStore {

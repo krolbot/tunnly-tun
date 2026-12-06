@@ -20,6 +20,8 @@ final class TunnelProvider: NEPacketTunnelProvider {
     private var underlay: ProviderOwnedUnderlay?
     private var pendingStart: PendingStart?
     private var stopping = false
+    private var diagnostics: SampleDiagnostics?
+    private var activeProbe: LatencyProbe?
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         lifecycleQueue.async { [weak self] in
@@ -35,6 +37,9 @@ final class TunnelProvider: NEPacketTunnelProvider {
                 return
             }
             self.stopping = true
+            self.activeProbe?.cancel()
+            self.activeProbe = nil
+            self.diagnostics = nil
             self.underlay?.stop()
             self.underlay = nil
             self.completePending(ProviderError.cancelled)
@@ -44,6 +49,60 @@ final class TunnelProvider: NEPacketTunnelProvider {
                 self.cancelTunnelWithError(error)
             }
             completionHandler()
+        }
+    }
+
+    override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+        lifecycleQueue.async { [weak self] in
+            let reply: (String) -> Void = { completionHandler?(Data($0.utf8)) }
+            guard let self, !self.stopping else { return reply(TunnelCoreError.stopped.rawValue) }
+            guard let command = DiagnosticCommand(message: messageData) else {
+                return reply(TunnelCoreError.invalidConfiguration.rawValue)
+            }
+            self.runDiagnostic(command, reply: reply)
+        }
+    }
+
+    private func runDiagnostic(_ command: DiagnosticCommand, reply: @escaping (String) -> Void) {
+        do {
+            switch command {
+            case .state:
+                let state = try session.state()
+                let details = [state.error?.rawValue, state.autoStatus].compactMap { $0 }
+                let selection = ["Selected: \(state.selectedOutbound ?? "—")"] + details
+                reply("\(state.status.rawValue) · network \(state.networkEpoch) · engine \(state.engineGeneration)\n" +
+                      selection.joined(separator: " · "))
+            case .startAuto:
+                guard let diagnostics, let balancer = diagnostics.balancer else { throw TunnelCoreError.invalidConfiguration }
+                try session.startAuto(balancer: balancer, url: diagnostics.url, status: diagnostics.expectedStatus ?? 204)
+                reply("Automatic selection requested")
+            case .stopAuto:
+                try session.stopAuto()
+                reply("Automatic selection stopped")
+            case .cancelProbe:
+                guard let activeProbe else { return reply("No measurement in progress") }
+                activeProbe.cancel()
+                reply("")
+            case .probe:
+                guard activeProbe == nil else { return reply("Measurement in progress") }
+                guard let diagnostics, let tag = diagnostics.tag else { throw TunnelCoreError.invalidConfiguration }
+                let probe = try session.probe(tag: tag, url: diagnostics.url,
+                                              status: diagnostics.expectedStatus ?? 204, timeoutMs: 10_000)
+                activeProbe = probe
+                DispatchQueue.global().async { [weak self] in
+                    let result: String
+                    do { result = "Probe: \(try probe.wait()) ms" }
+                    catch { result = "Probe: \((error as? TunnelCoreError ?? .bridgeFailure).rawValue)" }
+                    guard let self else { return reply(TunnelCoreError.stopped.rawValue) }
+                    self.lifecycleQueue.async {
+                        guard self.activeProbe === probe else { return reply(TunnelCoreError.stopped.rawValue) }
+                        self.activeProbe = nil
+                        reply(result)
+                    }
+                }
+            }
+        } catch {
+            reply((error as? TunnelCoreError ?? .bridgeFailure).rawValue)
         }
     }
 
@@ -67,6 +126,7 @@ final class TunnelProvider: NEPacketTunnelProvider {
                 plan = profile.networkPlan
             }
             let settings = try TunnelSettings.make(from: plan)
+            diagnostics = configuration.diagnostics
             let pending = PendingStart(profile: profile, mtu: plan.mtu, completion: completion)
             pendingStart = pending
             let id = pending.id
@@ -162,6 +222,7 @@ final class TunnelProvider: NEPacketTunnelProvider {
     private func completePending(_ error: Error?) {
         guard let pendingStart else { return }
         self.pendingStart = nil
+        if error != nil { diagnostics = nil }
         pendingStart.completion(error)
     }
 }
