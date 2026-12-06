@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Intent
 import android.net.VpnService
 import android.os.Bundle
+import android.view.WindowInsets
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -17,9 +18,15 @@ class HostActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setDecorFitsSystemWindows(false)
         status = TextView(this).apply { text = "Import a profile to connect." }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setOnApplyWindowInsetsListener { view, insets ->
+                val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+                insets
+            }
             addView(status)
             addView(Button(context).apply {
                 text = "Import and connect"
@@ -50,9 +57,18 @@ class HostActivity : Activity() {
         try {
             if (requestCode == IMPORT) {
                 val uri = requireNotNull(data?.data)
-                val bytes = requireNotNull(contentResolver.openInputStream(uri)).use { it.readNBytes(MAX_PROFILE + 1) }
-                require(bytes.size <= MAX_PROFILE)
-                profile = JSONObject(bytes.decodeToString(throwOnInvalidSequence = true))
+                val bytes = ByteArray(MAX_PROFILE + 1)
+                val size = requireNotNull(contentResolver.openInputStream(uri)).use { input ->
+                    var total = 0
+                    while (total < bytes.size) {
+                        val read = input.read(bytes, total, bytes.size - total)
+                        if (read == -1) break
+                        total += read
+                    }
+                    total
+                }
+                require(size <= MAX_PROFILE)
+                profile = JSONObject(bytes.decodeToString(endIndex = size, throwOnInvalidSequence = true))
                 val permission = VpnService.prepare(this)
                 if (permission != null) {
                     startActivityForResult(permission, VPN_PERMISSION)
