@@ -49,7 +49,7 @@ final class TunnelProvider: NEPacketTunnelProvider {
 
     private func beginStart(_ completion: @escaping (Error?) -> Void) {
         do {
-            guard pendingStart == nil, !session.isStarted else { throw TunnelCoreError.alreadyStarted }
+            guard pendingStart == nil, !session.isStarted else { throw TunnelCoreError.busy }
             stopping = false
             let configuration = try ImportedTunnelStore.load()
             guard let kind = TunnelProfileKind(rawValue: configuration.kind) else {
@@ -140,7 +140,7 @@ final class TunnelProvider: NEPacketTunnelProvider {
         }
         switch state.status {
         case .running: completePending(nil)
-        case .failed: failStart(TunnelCoreError.bridge(state.error ?? "Engine start failed."))
+        case .failed: failStart(state.error ?? TunnelCoreError.engineStartFailed)
         default:
             lifecycleQueue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
                 self?.checkStartup(id)

@@ -106,7 +106,8 @@ class ExampleVpnService : VpnService() {
         try {
             val profile = TunnlyTun.prepare(request.kind, request.rawProfile, request.assets)
             val plan = request.interfacePlanJson?.let(VpnPlan::parse) ?: VpnPlan.from(profile.networkPlan)
-            val network = physicalNetwork ?: currentPhysicalNetwork() ?: error("No physical network")
+            val network = currentPhysicalNetwork() ?: physicalNetwork?.takeIf(::isPhysical)
+                ?: availableNetworks.keys.firstOrNull(::isPhysical) ?: error("No physical network")
             physicalNetwork = network
             val descriptor = establish(plan)
             tun = descriptor
@@ -122,7 +123,7 @@ class ExampleVpnService : VpnService() {
     private fun useNetwork(network: Network?) {
         physicalNetwork = network
         nativeSession?.let { it.updateNetwork(++epoch, network?.let { next -> AndroidLink(this, next) }) }
-        setUnderlyingNetworks(network?.let { arrayOf(it) })
+        setUnderlyingNetworks(network?.let { arrayOf(it) } ?: emptyArray())
     }
 
     private fun closeSession() {
@@ -145,7 +146,8 @@ class ExampleVpnService : VpnService() {
     private fun currentPhysicalNetwork(): Network? = connectivity.activeNetwork?.takeIf(::isPhysical)
 
     private fun isPhysical(network: Network): Boolean = connectivity.getNetworkCapabilities(network)
-        ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true
+        ?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+            it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) } == true
 
     private fun enqueue(block: () -> Unit) {
         runCatching { worker.execute(block) }

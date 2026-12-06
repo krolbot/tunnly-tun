@@ -12,6 +12,8 @@ The host prepares a native [Xray JSON](internal/xray/README.md) or [AmneziaWG qu
 
 On Xray, the public API includes a cancellable HTTPS probe of a single outbound and automatic selection for one balancer. Selection changes new connections on the same core and TUN. Network changes may restart the engine on the existing system TUN. AWG does not implement these Xray selection operations.
 
+Kotlin reports SDK failures as `TunnelException` with a `TunnelErrorCode`; Swift throws `TunnelCoreError`. Use the typed value rather than parsing error text. `CONFIG_INVALID` and `UNSUPPORTED` mean the request must change, `NETWORK_UNAVAILABLE` means there is no usable current engine for the operation, and `UNDERLAY_FAILED` means the host denied socket use or failed to resolve the gateway. A probe can report `CANCELLED`, `TIMEOUT`, `PROBE_FAILED` or `NO_AVAILABLE_CANDIDATE`. `STOP_UNCONFIRMED` is not a successful stop: do not start a replacement until cleanup is confirmed. `BRIDGE_FAILURE` indicates an unexpected SDK binding failure.
+
 ## Distribution
 
 The library source is Apache-2.0. Dependencies, including MPL-2.0 Xray and MIT AmneziaWG, keep their original licenses. Each build produces a SHA-256 manifest and a dependency/license inventory alongside its distributable. See [Third-party notices](THIRD_PARTY_NOTICES.md). An SDK build does not replace signed-device and physical-network acceptance.

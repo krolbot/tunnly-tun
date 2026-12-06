@@ -25,6 +25,7 @@ final class ProviderOwnedUnderlay {
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "com.tunnly.tun.provider-underlay")
     private var current: Generation?
+    private var lastPath: NWPath?
     private var epoch: Int64 = 0
     private var started = false
     private var onChange: ((Int64, ProviderLink?) -> Void)?
@@ -51,7 +52,8 @@ final class ProviderOwnedUnderlay {
     }
 
     private func publish(_ path: NWPath) {
-        guard started else { return }
+        guard started, lastPath != path else { return }
+        lastPath = path
         current?.invalidate()
         epoch += 1
 

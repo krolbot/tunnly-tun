@@ -30,7 +30,7 @@ xcodebuild -project TunnlyTunHost.xcodeproj -scheme Host -configuration Release 
 
 ## Network ownership and DNS
 
-`ProviderOwnedUnderlay` uses `NWPathMonitor` to create one immutable link generation for each usable physical path and sends every path change to `TunnelSession.updateNetwork`. The public packet interface remains `NEPacketTunnelFlow`; the sample never scans for or adopts a tunnel file descriptor.
+`ProviderOwnedUnderlay` uses `NWPathMonitor` to create one immutable link generation for each usable physical path. It ignores identical path snapshots. The sample does not observe DNS-only changes on iOS because its first-hop resolver is disabled. The public packet interface remains `NEPacketTunnelFlow`; the sample never scans for or adopts a tunnel file descriptor.
 
 Network Extension has no public equivalent of Android's socket-protection API, nor a public resolver that binds arbitrary Go sockets to a selected `NWPath`. The sample therefore fails closed for names: its resolver returns no addresses, so all AmneziaWG peer endpoints and Xray remote gateways must be literal IPv4 or IPv6 addresses. The core accepts literal endpoints without calling the resolver. A hostname makes startup or the outbound dial fail instead of using VPN DNS or a system DNS fallback.
 

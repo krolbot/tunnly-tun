@@ -59,9 +59,27 @@ enum class TunnelPhase(internal val wireName: String) {
     FAILED("failed"),
 }
 
+enum class TunnelErrorCode {
+    CONFIG_INVALID, ENGINE_START_FAILED, PACKET_IO_FAILED, UNSUPPORTED, UNDERLAY_FAILED,
+    BUSY, STOPPED, STOP_UNCONFIRMED, NETWORK_UNAVAILABLE, TIMEOUT, CANCELLED,
+    PROBE_FAILED, NO_AVAILABLE_CANDIDATE, BRIDGE_FAILURE;
+
+    internal companion object {
+        fun decode(raw: String?): TunnelErrorCode = entries.firstOrNull { it.name == raw } ?: BRIDGE_FAILURE
+    }
+}
+
+class TunnelException internal constructor(val code: TunnelErrorCode) : IOException(code.name)
+
+private inline fun <T> nativeCall(block: () -> T): T = try {
+    block()
+} catch (error: Exception) {
+    throw TunnelException(TunnelErrorCode.decode(error.message))
+}
+
 data class TunnelState(
     val phase: TunnelPhase,
-    val errorCode: String?,
+    val errorCode: TunnelErrorCode?,
     val networkEpoch: Long,
     val engineGeneration: Long,
     val selectedOutbound: String?,
@@ -70,12 +88,12 @@ data class TunnelState(
 
 class TunnelSession internal constructor(private val native: Session) {
     /** RUNNING means the engine started, not that a remote endpoint is reachable. */
-    fun state(): TunnelState {
+    fun state(): TunnelState = nativeCall {
         val json = JSONObject(native.state())
         val status = json.getString("status")
-        return TunnelState(
+        TunnelState(
             phase = TunnelPhase.entries.first { it.wireName == status },
-            errorCode = json.optString("error").ifEmpty { null },
+            errorCode = json.optString("error").takeIf { it.isNotEmpty() }?.let { TunnelErrorCode.decode(it) },
             networkEpoch = json.getLong("networkEpoch"),
             engineGeneration = json.getLong("engineGeneration"),
             selectedOutbound = json.optString("selectedOutbound").ifEmpty { null },
@@ -85,28 +103,27 @@ class TunnelSession internal constructor(private val native: Session) {
 
     /** Pass null when no physical network is available. Epochs must increase. */
     fun updateNetwork(epoch: Long, link: AndroidLink?) {
-        require(epoch >= 0) { "Network epoch must not be negative" }
-        native.updateNetwork(epoch, link?.native)
+        nativeCall { native.updateNetwork(epoch, link?.native) }
     }
 
     fun probe(tag: String, url: String, expectedStatus: Int = 204, timeoutMs: Long = 3_000): LatencyProbe =
-        LatencyProbe(native.newProbe(tag, url, expectedStatus.toLong(), timeoutMs))
+        nativeCall { LatencyProbe(native.newProbe(tag, url, expectedStatus.toLong(), timeoutMs)) }
 
     fun startAuto(balancer: String, url: String, expectedStatus: Int = 204) {
-        native.startAuto(balancer, url, expectedStatus.toLong())
+        nativeCall { native.startAuto(balancer, url, expectedStatus.toLong()) }
     }
 
-    fun stopAuto() { native.stopAuto() }
+    fun stopAuto() { nativeCall { native.stopAuto() } }
 
     /** Blocks until native shutdown is confirmed or the deadline expires. Call off the main thread. */
-    fun stop(timeoutMs: Long = 5_000) { native.stop(timeoutMs) }
+    fun stop(timeoutMs: Long = 5_000) { nativeCall { native.stop(timeoutMs) } }
 }
 
 class LatencyProbe internal constructor(private val native: Probe) {
     fun cancel() { native.cancel() }
 
     /** Waits for the bounded probe on the caller's thread; result is in milliseconds. */
-    fun awaitLatencyMs(): Long = native.awaitResult().latencyMs
+    fun awaitLatencyMs(): Long = nativeCall { native.awaitResult().latencyMs }
 }
 
 /** Protection, socket binding, and DNS for a single physical [Network]. */
@@ -139,10 +156,10 @@ class AndroidLink(vpnService: VpnService, network: Network) {
 object TunnlyTun {
     @JvmStatic
     fun prepare(kind: ProfileKind, raw: String, assets: String = ""): TunnelProfile =
-        TunnelProfile(Mobile.prepare(kind.wireName, raw, assets))
+        nativeCall { TunnelProfile(Mobile.prepare(kind.wireName, raw, assets)) }
 
     /** Starts on a duplicate of the original [tun]; the caller keeps its descriptor. */
     @JvmStatic
     fun start(profile: TunnelProfile, tun: ParcelFileDescriptor, mtu: Int, link: AndroidLink): TunnelSession =
-        TunnelSession(Mobile.startFD(profile.native, tun.fd.toLong(), mtu.toLong(), link.native))
+        nativeCall { TunnelSession(Mobile.startFD(profile.native, tun.fd.toLong(), mtu.toLong(), link.native)) }
 }

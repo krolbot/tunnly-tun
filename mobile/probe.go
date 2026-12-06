@@ -67,7 +67,7 @@ func (s *Session) NewProbe(tag, raw string, status, timeoutMs int) (*Probe, erro
 			err = engine.ErrCancelled
 		}
 		if err != nil {
-			p.err = errors.New(code(err))
+			p.err = publicError(err)
 			return
 		}
 		p.result.LatencyMs = d.Milliseconds()
@@ -78,6 +78,9 @@ func (s *Session) NewProbe(tag, raw string, status, timeoutMs int) (*Probe, erro
 func (s *Session) selectorLocked() (*attempt, selector, error) {
 	if s.closing {
 		return nil, nil, engine.ErrStopped
+	}
+	if s.profile.awg {
+		return nil, nil, engine.ErrUnsupported
 	}
 	a := s.current
 	if a == nil || s.state.Status != running || a.ctx.Err() != nil {
@@ -108,7 +111,7 @@ func (s *Session) StartAuto(balancer, raw string, status int) error {
 	}
 	tags, e := r.Candidates(balancer)
 	if e != nil {
-		return e
+		return publicError(e)
 	}
 	if len(tags) < 2 {
 		return engine.ErrConfig
@@ -123,6 +126,9 @@ func (s *Session) StartAuto(balancer, raw string, status int) error {
 func (s *Session) StopAuto() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.profile != nil && s.profile.awg {
+		return engine.ErrUnsupported
+	}
 	m := s.auto
 	if m == nil {
 		return nil
@@ -133,7 +139,7 @@ func (s *Session) StopAuto() error {
 	s.auto = nil
 	if _, r, e := s.selectorLocked(); e == nil {
 		if e = r.Override(m.balancer, ""); e != nil {
-			return e
+			return publicError(e)
 		}
 	}
 	s.state.Selected = ""

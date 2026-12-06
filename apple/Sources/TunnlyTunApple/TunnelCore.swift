@@ -9,24 +9,23 @@ private final class NativeLink: NSObject, TTMobileLinkProtocol {
     func resolve(_ host: String?) -> String { host.map { link.resolve($0).joined(separator: "\n") } ?? "" }
 }
 
-public enum TunnelCoreError: LocalizedError {
-    case bridge(String)
-    case notRunning
-    case alreadyStarted
-    case invalidStopTimeout
+public enum TunnelCoreError: String, LocalizedError, Decodable {
+    case invalidConfiguration = "CONFIG_INVALID"
+    case engineStartFailed = "ENGINE_START_FAILED"
+    case packetIOFailed = "PACKET_IO_FAILED"
+    case unsupported = "UNSUPPORTED"
+    case underlayFailed = "UNDERLAY_FAILED"
+    case busy = "BUSY"
+    case stopped = "STOPPED"
+    case stopUnconfirmed = "STOP_UNCONFIRMED"
+    case networkUnavailable = "NETWORK_UNAVAILABLE"
+    case timeout = "TIMEOUT"
+    case cancelled = "CANCELLED"
+    case probeFailed = "PROBE_FAILED"
+    case noAvailableCandidate = "NO_AVAILABLE_CANDIDATE"
+    case bridgeFailure = "BRIDGE_FAILURE"
 
-    public var errorDescription: String? {
-        switch self {
-        case let .bridge(message):
-            return message
-        case .notRunning:
-            return "No tunnel session is running."
-        case .alreadyStarted:
-            return "A tunnel session is already started."
-        case .invalidStopTimeout:
-            return "The stop timeout must be between 1 and 120000 milliseconds."
-        }
-    }
+    public var errorDescription: String? { rawValue }
 }
 
 public struct PreparedTunnelProfile {
@@ -64,7 +63,7 @@ public enum TunnelCore {
         guard let profile = TTMobilePrepare(kind.rawValue, raw, assets, &error) else {
             throw bridgeError(error)
         }
-        let plan = try JSONDecoder().decode(TunnelNetworkPlan.self, from: Data(profile.networkPlanJSON().utf8))
+        let plan = try nativeCall { try JSONDecoder().decode(TunnelNetworkPlan.self, from: Data(profile.networkPlanJSON().utf8)) }
         return PreparedTunnelProfile(value: profile, networkPlan: plan)
     }
 }
@@ -76,7 +75,7 @@ public enum TunnelPhase: String, Decodable {
 public struct TunnelState: Decodable {
     /// `running` means the engine started, not that a remote endpoint is reachable.
     public let status: TunnelPhase
-    public let error: String?
+    public let error: TunnelCoreError?
     public let networkEpoch: Int64
     public let engineGeneration: Int64
     public let selectedOutbound: String?
@@ -102,7 +101,7 @@ public final class TunnelSession {
     }
 
     public func start(profile: PreparedTunnelProfile, mtu: Int, link: ProviderLink) throws {
-        guard value == nil else { throw TunnelCoreError.alreadyStarted }
+        guard value == nil else { throw TunnelCoreError.busy }
 
         var error: NSError?
         guard let pipe = TTMobileNewPacketPipe(mtu, &error) else {
@@ -121,34 +120,34 @@ public final class TunnelSession {
     public var isStarted: Bool { value != nil }
 
     public func state() throws -> TunnelState {
-        guard let value else { throw TunnelCoreError.notRunning }
-        return try JSONDecoder().decode(TunnelState.self, from: Data(value.state().utf8))
+        guard let value else { throw TunnelCoreError.stopped }
+        return try nativeCall { try JSONDecoder().decode(TunnelState.self, from: Data(value.state().utf8)) }
     }
 
     public func updateNetwork(epoch: Int64, link: ProviderLink?) throws {
-        guard let value else { throw TunnelCoreError.notRunning }
-        try value.updateNetwork(epoch, link: link.map(NativeLink.init))
+        guard let value else { throw TunnelCoreError.stopped }
+        try nativeCall { try value.updateNetwork(epoch, link: link.map(NativeLink.init)) }
     }
 
     public func probe(tag: String, url: String, status: Int = 204, timeoutMs: Int = 3000) throws -> LatencyProbe {
-        guard let value else { throw TunnelCoreError.notRunning }
-        return LatencyProbe(try value.newProbe(tag, raw: url, status: status, timeoutMs: timeoutMs))
+        guard let value else { throw TunnelCoreError.stopped }
+        return try nativeCall { LatencyProbe(try value.newProbe(tag, raw: url, status: status, timeoutMs: timeoutMs)) }
     }
 
     public func startAuto(balancer: String, url: String, status: Int = 204) throws {
-        guard let value else { throw TunnelCoreError.notRunning }
-        try value.startAuto(balancer, raw: url, status: status)
+        guard let value else { throw TunnelCoreError.stopped }
+        try nativeCall { try value.startAuto(balancer, raw: url, status: status) }
     }
 
-    public func stopAuto() throws { try value?.stopAuto() }
+    public func stopAuto() throws { try nativeCall { try value?.stopAuto() } }
 
     /// Stop from the lifecycle queue, not the main thread. A timeout can be retried.
     public func stop(timeoutMs: Int = 5_000) throws {
-        guard (1...120_000).contains(timeoutMs) else { throw TunnelCoreError.invalidStopTimeout }
+        guard (1...120_000).contains(timeoutMs) else { throw TunnelCoreError.invalidConfiguration }
         guard let value else { return }
         adapter.detach()
         defer { pipe?.close(); pipe = nil }
-        try value.stop(timeoutMs)
+        try nativeCall { try value.stop(timeoutMs) }
         self.value = nil
     }
 }
@@ -158,10 +157,14 @@ public final class LatencyProbe {
     fileprivate init(_ value: TTMobileProbe) { self.value = value }
     public func cancel() { value.cancel() }
     /// Call on a background worker; this waits for the bounded probe.
-    public func wait() throws -> Int64 { try value.awaitResult().latencyMs }
+    public func wait() throws -> Int64 { try nativeCall { try value.awaitResult().latencyMs } }
 }
 
-private func bridgeError(_ error: NSError?) -> Error {
-    if let error { return error }
-    return TunnelCoreError.bridge("TunCore rejected the requested operation.")
+private func bridgeError(_ error: NSError?) -> TunnelCoreError {
+    error.flatMap { TunnelCoreError(rawValue: $0.localizedDescription) } ?? .bridgeFailure
+}
+
+private func nativeCall<T>(_ operation: () throws -> T) throws -> T {
+    do { return try operation() }
+    catch { throw bridgeError(error as NSError) }
 }

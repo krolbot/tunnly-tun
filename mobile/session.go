@@ -18,6 +18,7 @@ import (
 type Profile struct {
 	plan  engine.NetworkPlan
 	start func(context.Context, engine.Port, engine.Underlay, int) (engine.Runtime, error)
+	awg   bool
 }
 
 func Prepare(kind, raw, assets string) (*Profile, error) {
@@ -28,7 +29,7 @@ func Prepare(kind, raw, assets string) (*Profile, error) {
 	case "awg":
 		p, err := awg.Prepare(raw)
 		if err != nil {
-			return nil, err
+			return nil, publicError(err)
 		}
 		return &Profile{p.Plan(), func(c context.Context, t engine.Port, l engine.Underlay, m int) (engine.Runtime, error) {
 			r, e := p.Start(c, t, l, m)
@@ -36,11 +37,11 @@ func Prepare(kind, raw, assets string) (*Profile, error) {
 				return nil, e
 			}
 			return r, e
-		}}, nil
+		}, true}, nil
 	case "xray":
 		p, err := xray.Prepare(raw, assets)
 		if err != nil {
-			return nil, err
+			return nil, publicError(err)
 		}
 		return &Profile{p.Plan(), func(c context.Context, t engine.Port, l engine.Underlay, m int) (engine.Runtime, error) {
 			r, e := p.Start(c, t, l, m)
@@ -48,7 +49,7 @@ func Prepare(kind, raw, assets string) (*Profile, error) {
 				return nil, e
 			}
 			return r, e
-		}}, nil
+		}, false}, nil
 	default:
 		return nil, engine.ErrUnsupported
 	}
@@ -362,13 +363,20 @@ func (s *Session) run() {
 }
 
 func code(err error) string {
+	if e := publicError(err); e != nil {
+		return e.Error()
+	}
+	return ""
+}
+
+func publicError(err error) error {
 	if err == nil {
-		return ""
+		return nil
 	}
 	for _, e := range []error{engine.ErrConfig, engine.ErrStart, engine.ErrPacketIO, engine.ErrUnsupported, engine.ErrUnderlay, engine.ErrBusy, engine.ErrStopped, engine.ErrUnconfirmed, engine.ErrNoNetwork, engine.ErrTimeout, engine.ErrCancelled, engine.ErrProbe, engine.ErrNoCandidate} {
 		if errors.Is(err, e) {
-			return e.Error()
+			return e
 		}
 	}
-	return engine.ErrStart.Error()
+	return engine.ErrStart
 }

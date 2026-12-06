@@ -17,6 +17,23 @@ import (
 
 type testLink struct{}
 
+func TestPublicErrorsAreStableAndAWGDoesNotSelect(t *testing.T) {
+	if _, err := Prepare("xray", "private invalid profile", ""); err != engine.ErrConfig {
+		t.Fatalf("expected the public configuration sentinel, got %v", err)
+	}
+	s := &Session{profile: &Profile{awg: true}}
+	const target = "https://example.test/"
+	if _, err := s.NewProbe("out", target, 204, 1000); err != engine.ErrUnsupported {
+		t.Fatalf("AWG probe: %v", err)
+	}
+	if err := s.StartAuto("balance", target, 204); err != engine.ErrUnsupported {
+		t.Fatalf("AWG start auto: %v", err)
+	}
+	if err := s.StopAuto(); err != engine.ErrUnsupported {
+		t.Fatalf("AWG stop auto: %v", err)
+	}
+}
+
 func (testLink) Protect(int) bool      { return true }
 func (testLink) Resolve(string) string { return "127.0.0.1" }
 
