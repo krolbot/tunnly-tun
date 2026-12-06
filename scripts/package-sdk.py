@@ -74,8 +74,9 @@ def main():
             dependencies[key] = Path(directory)
     inventory = {"sourceCommit": command("git", "rev-parse", "HEAD"), "go": command("go", "version"),
                  "platform": platform, "goPackageDependencyGraphs": graphs, "modules": []}
-    if command("git", "status", "--porcelain"):
-        raise ValueError("Build source has uncommitted changes")
+    status = command("git", "status", "--porcelain", "--untracked-files=all")
+    if status:
+        raise ValueError(f"Build source has uncommitted changes:\n{status}")
     with zipfile.ZipFile(dist / f"{name}.zip", "w", zipfile.ZIP_DEFLATED) as bundle:
         for file in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
             bundle.write(ROOT / file, file)

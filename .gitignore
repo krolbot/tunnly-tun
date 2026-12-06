@@ -1,6 +1,8 @@
 /dist/
 /.tools/
 **/.gradle/
+/android/.kotlin/
+/examples/android/.kotlin/
 **/build/
 **/local.properties
 **/*.xcodeproj/xcuserdata/
