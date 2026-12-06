@@ -15,9 +15,16 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Install Android and Gradle tools
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: 'platforms;android-35 ndk;28.2.13676358'
+      - name: Install Gradle
+        shell: bash
         run: |
-          sdkmanager --install 'platforms;android-35' 'ndk;28.2.13676358'
           printf 'ANDROID_NDK_HOME=%s/ndk/28.2.13676358\n' "$ANDROID_HOME" >> "$GITHUB_ENV"
           curl --fail --location --silent --show-error https://services.gradle.org/distributions/gradle-9.5.1-bin.zip -o "$RUNNER_TEMP/gradle.zip"
           printf '%s  %s\n' bafc141b619ad6350fd975fc903156dd5c151998cc8b058e8c1044ab5f7b031f "$RUNNER_TEMP/gradle.zip" | sha256sum -c -
