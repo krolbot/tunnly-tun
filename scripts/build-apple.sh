@@ -26,10 +26,12 @@ require xcrun
 rm -rf "$build" "$dist/TunnlyTunApple.xcframework"
 mkdir -p "$build"
 
-# gomobile reads the Go tool declaration from go.mod, so this works from a fresh checkout.
 (
     cd "$root"
-    go tool gomobile init
+    tools=$(mktemp -d)
+    trap 'rm -rf -- "$tools"' EXIT
+    go build -o "$tools/gobind" golang.org/x/mobile/cmd/gobind
+    export PATH="$tools:$PATH"
     go tool gomobile bind -target=ios -iosversion=15.0 -prefix TT -o "$build/TunCore.xcframework" ./mobile
 )
 
