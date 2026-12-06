@@ -13,10 +13,14 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import android.os.ResultReceiver
 import io.tunnly.tun.AndroidLink
+import io.tunnly.tun.LatencyProbe
 import io.tunnly.tun.ProfileKind
 import io.tunnly.tun.TunnlyTun
+import io.tunnly.tun.TunnelException
 import io.tunnly.tun.TunnelNetworkPlan
 import io.tunnly.tun.TunnelSession
 import java.util.concurrent.ExecutorService
@@ -30,6 +34,7 @@ class ExampleVpnService : VpnService() {
     private val worker: ExecutorService = Executors.newSingleThreadExecutor()
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private var nativeSession: TunnelSession? = null
+    private var probe: LatencyProbe? = null
     private var tun: ParcelFileDescriptor? = null
     private var physicalNetwork: Network? = null
     private val availableNetworks = linkedMapOf<Network, LinkProperties>()
@@ -78,6 +83,7 @@ class ExampleVpnService : VpnService() {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf(startId)
             }
+            ACTION_DIAGNOSTICS -> enqueue { diagnostics(intent, startId) }
         }
         return START_NOT_STICKY
     }
@@ -125,11 +131,68 @@ class ExampleVpnService : VpnService() {
     }
 
     private fun closeSession() {
+        probe?.cancel()
+        probe = null
         nativeSession?.let { session -> runCatching { session.stop(STOP_TIMEOUT_MS) } }
         nativeSession = null
         tun?.close()
         tun = null
         setUnderlyingNetworks(null)
+    }
+
+    @Suppress("DEPRECATION") // API 31 and 32 use the original Parcelable accessor.
+    private fun diagnostics(intent: Intent, startId: Int) {
+        val reply: ResultReceiver? = intent.getParcelableExtra(EXTRA_REPLY)
+        fun report(message: String) = reply?.send(0, Bundle().apply { putString(EXTRA_RESULT, message) })
+        val session = nativeSession ?: run {
+            report("No tunnel session")
+            stopSelf(startId)
+            return
+        }
+        val url = intent.getStringExtra(EXTRA_URL).orEmpty()
+        val name = intent.getStringExtra(EXTRA_NAME).orEmpty()
+        val status = intent.getIntExtra(EXTRA_STATUS, 204)
+        try {
+            when (intent.getStringExtra(EXTRA_COMMAND)) {
+                Command.STATE.name -> {
+                    val state = session.state()
+                    report("${state.phase} · network ${state.networkEpoch} · engine ${state.engineGeneration}\n" +
+                        "Selected: ${state.selectedOutbound ?: "—"}" +
+                        listOfNotNull(state.errorCode?.name, state.autoStatus).joinToString("") { " · $it" })
+                }
+                Command.START_AUTO.name -> {
+                    session.startAuto(name, url, status)
+                    report("Automatic selection requested")
+                }
+                Command.STOP_AUTO.name -> {
+                    session.stopAuto()
+                    report("Automatic selection stopped")
+                }
+                Command.CANCEL_PROBE.name -> {
+                    probe?.cancel() ?: report("No measurement in progress")
+                }
+                Command.PROBE.name -> {
+                    if (probe != null) {
+                        report("Measurement in progress")
+                        return
+                    }
+                    val pending = session.probe(name, url, status, timeoutMs = 10_000)
+                    probe = pending
+                    Thread({
+                        val result = try { "Probe: ${pending.awaitLatencyMs()} ms" }
+                        catch (error: TunnelException) { "Probe: ${error.code.name}" }
+                        enqueue {
+                            if (probe === pending) {
+                                probe = null
+                                report(result)
+                            }
+                        }
+                    }, "tunnly-example-probe").start()
+                }
+            }
+        } catch (error: TunnelException) {
+            report(error.code.name)
+        }
     }
 
     private fun establish(plan: VpnPlan): ParcelFileDescriptor {
@@ -240,9 +303,12 @@ class ExampleVpnService : VpnService() {
         }
     }
 
+    internal enum class Command { STATE, START_AUTO, STOP_AUTO, PROBE, CANCEL_PROBE }
+
     companion object {
         private const val ACTION_CONNECT = "io.tunnly.tun.example.CONNECT"
         private const val ACTION_STOP = "io.tunnly.tun.example.STOP"
+        private const val ACTION_DIAGNOSTICS = "io.tunnly.tun.example.DIAGNOSTICS"
         private const val CHANNEL_ID = "tunnly-tunnel"
         private const val NOTIFICATION_ID = 1
         private const val STOP_TIMEOUT_MS = 5_000L
@@ -250,6 +316,12 @@ class ExampleVpnService : VpnService() {
         private const val EXTRA_PROFILE = "profile"
         private const val EXTRA_ASSETS = "assets"
         private const val EXTRA_INTERFACE_PLAN = "interfacePlan"
+        private const val EXTRA_REPLY = "reply"
+        internal const val EXTRA_RESULT = "result"
+        private const val EXTRA_COMMAND = "command"
+        private const val EXTRA_URL = "url"
+        private const val EXTRA_NAME = "name"
+        private const val EXTRA_STATUS = "status"
 
         fun connect(
             context: Context,
@@ -270,6 +342,17 @@ class ExampleVpnService : VpnService() {
 
         fun disconnect(context: Context) {
             context.startService(Intent(context, ExampleVpnService::class.java).setAction(ACTION_STOP))
+        }
+
+        internal fun diagnostics(context: Context, command: Command, url: String, name: String, status: Int, reply: ResultReceiver) {
+            context.startService(Intent(context, ExampleVpnService::class.java).apply {
+                action = ACTION_DIAGNOSTICS
+                putExtra(EXTRA_COMMAND, command.name)
+                putExtra(EXTRA_URL, url)
+                putExtra(EXTRA_NAME, name)
+                putExtra(EXTRA_STATUS, status)
+                putExtra(EXTRA_REPLY, reply)
+            })
         }
     }
 }

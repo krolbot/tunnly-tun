@@ -5,22 +5,28 @@ import android.app.Activity
 import android.content.Intent
 import android.net.VpnService
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.ResultReceiver
 import android.view.WindowInsets
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import io.tunnly.tun.ProfileKind
+import io.tunnly.tun.example.ExampleVpnService.Command
 import org.json.JSONObject
 
 class HostActivity : Activity() {
     private var profile: JSONObject? = null
     private lateinit var status: TextView
+    private lateinit var diagnostics: LinearLayout
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setDecorFitsSystemWindows(false)
         status = TextView(this).apply { text = "Import a profile to connect." }
-        setContentView(LinearLayout(this).apply {
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setOnApplyWindowInsetsListener { view, insets ->
                 val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
@@ -40,11 +46,15 @@ class HostActivity : Activity() {
             addView(Button(context).apply {
                 text = "Disconnect"
                 setOnClickListener {
+                    diagnostics.removeAllViews()
                     ExampleVpnService.disconnect(this@HostActivity)
                     status.text = "Disconnect requested."
                 }
             })
-        })
+            diagnostics = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+            addView(diagnostics)
+        }
+        setContentView(ScrollView(this).apply { addView(content) })
     }
 
     @Deprecated("Activity compatibility API; the sample uses no AndroidX dependencies.")
@@ -86,6 +96,7 @@ class HostActivity : Activity() {
             }
             val plan = config.optJSONObject("interfacePlan")
             require(kind != ProfileKind.XRAY || plan != null)
+            showDiagnostics(config.optJSONObject("diagnostics"))
             ExampleVpnService.connect(this, kind, config.getString("raw"), config.optString("assets"), plan?.toString())
             status.text = "Connection requested."
         } catch (_: Exception) {
@@ -94,7 +105,42 @@ class HostActivity : Activity() {
         }
     }
 
+    private fun showDiagnostics(config: JSONObject?) {
+        diagnostics.removeAllViews()
+        if (config == null) return
+        val url = config.getString("url")
+        val expectedStatus = config.optInt("expectedStatus", 204)
+        val state = TextView(this)
+        val measurement = TextView(this)
+        fun action(label: String, command: Command, output: TextView, name: String = "") {
+            diagnostics.addView(Button(this).apply {
+                text = label
+                setOnClickListener {
+                    if (command == Command.PROBE) output.text = "Measuring…"
+                    val reply = object : ResultReceiver(mainHandler) {
+                        override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                            output.text = resultData?.getString(ExampleVpnService.EXTRA_RESULT).orEmpty()
+                        }
+                    }
+                    ExampleVpnService.diagnostics(this@HostActivity, command, url, name, expectedStatus, reply)
+                }
+            })
+        }
+        action("Read tunnel state", Command.STATE, state)
+        config.optString("balancer").takeIf { it.isNotEmpty() }?.let {
+            action("Start automatic selection", Command.START_AUTO, state, it)
+            action("Stop automatic selection", Command.STOP_AUTO, state)
+        }
+        diagnostics.addView(state)
+        config.optString("tag").takeIf { it.isNotEmpty() }?.let {
+            action("Measure outbound latency", Command.PROBE, measurement, it)
+            action("Cancel measurement", Command.CANCEL_PROBE, measurement)
+            diagnostics.addView(measurement)
+        }
+    }
+
     private companion object {
+        val mainHandler = Handler(Looper.getMainLooper())
         const val IMPORT = 1
         const val VPN_PERMISSION = 2
         const val MAX_PROFILE = 128 * 1024
