@@ -9,7 +9,7 @@
 **/*.xcuserstate
 /examples/ios/TunnlyTunHost.xcodeproj/
 /examples/ios/Frameworks/*.xcframework/
-/android/library/libs/*.aar
+
 *.mobileprovision
 *.p12
 *.jks

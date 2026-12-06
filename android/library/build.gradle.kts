@@ -2,10 +2,10 @@ plugins {
     id("com.android.library")
 }
 
-val nativeAar = layout.projectDirectory.file("libs/tunnly-tun-native.aar")
+val nativeAar = layout.buildDirectory.file("gomobile/tunnly-tun-native.aar")
 val nativeFiles = layout.buildDirectory.dir("generated/native")
 val extractNative by tasks.registering(Sync::class) {
-    from(zipTree(nativeAar.asFile)) {
+    from(zipTree(nativeAar.get().asFile)) {
         include("classes.jar", "jni/**/*.so")
         rename("classes.jar", "tunnly-tun-native.jar")
     }

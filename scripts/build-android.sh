@@ -3,7 +3,7 @@ set -euo pipefail
 export GOTOOLCHAIN=local
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-native_aar="$root/android/library/libs/tunnly-tun-native.aar"
+native_aar="$root/android/library/build/gomobile/tunnly-tun-native.aar"
 
 mkdir -p "$(dirname -- "$native_aar")" "$root/dist"
 (
