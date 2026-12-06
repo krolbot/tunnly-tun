@@ -76,6 +76,7 @@ build_slice() {
         -framework TunCore \
         -framework Foundation \
         -framework NetworkExtension \
+        -lresolv \
         -Xlinker -install_name \
         -Xlinker @rpath/TunnlyTunApple.framework/TunnlyTunApple \
         "${sources[@]}" \
