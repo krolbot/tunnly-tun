@@ -31,7 +31,7 @@ android {
     }
 
     sourceSets.named("main") {
-        jniLibs.srcDir(nativeFiles.map { it.dir("jni") })
+        jniLibs.srcDir(nativeFiles.get().dir("jni").asFile)
     }
 }
 
