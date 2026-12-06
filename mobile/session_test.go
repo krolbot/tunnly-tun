@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/krolbot/tunnly-tun/internal/engine"
@@ -93,6 +94,20 @@ func TestStopCancelsStartupAndRetainsOwnerUntilCleanup(t *testing.T) {
 	if e = s.Stop(1000); e != nil {
 		t.Fatal(e)
 	}
+	var stops atomic.Int32
+	replacement, e := Start(&Profile{start: func(context.Context, engine.Port, engine.Underlay, int) (engine.Runtime, error) {
+		return testRuntime{&stops}, nil
+	}}, next, testLink{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer replacement.Stop(1000)
+	waitState(t, replacement, "running")
+	packet := make([]byte, 20)
+	packet[0] = 0x45
+	if e = s.Stop(1000); e != nil || stops.Load() != 0 || !next.SubmitFor(next.Generation(), packet) {
+		t.Fatalf("stopping A touched B: %v", e)
+	}
 }
 func TestAutoSelectionIgnoresManualProbe(t *testing.T) {
 	runtime := &selectorRuntime{}
@@ -139,6 +154,7 @@ func TestAutoSelectionIgnoresManualProbe(t *testing.T) {
 type selectorRuntime struct {
 	mu        sync.Mutex
 	overrides []string
+	probe     func(context.Context, string) error
 }
 
 func (*selectorRuntime) Close() error { return nil }
@@ -151,8 +167,89 @@ func (r *selectorRuntime) Override(_ string, tag string) error {
 	r.overrides = append(r.overrides, tag)
 	return nil
 }
-func (*selectorRuntime) Probe(context.Context, string, string, int) (time.Duration, error) {
+func (r *selectorRuntime) Probe(ctx context.Context, tag, _ string, _ int) (time.Duration, error) {
+	if r.probe != nil {
+		return time.Millisecond, r.probe(ctx, tag)
+	}
 	return time.Millisecond, nil
+}
+
+func TestAutoSelectionRequiresConfirmedFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		r := &selectorRuntime{probe: func(_ context.Context, tag string) error {
+			if tag == "out-a" {
+				calls++
+				if calls != 1 && calls != 3 {
+					return engine.ErrProbe
+				}
+			}
+			return nil
+		}}
+		s := startTestSelector(t, r)
+		waitSelected(t, s, "out-a")
+		time.Sleep(31 * time.Second)
+		synctest.Wait()
+		if got := r.overrideTargets(); len(got) != 1 || got[0] != "out-a" {
+			t.Fatalf("single failure switched selection: %v", got)
+		}
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		if got := r.overrideTargets(); len(got) != 2 || got[1] != "out-b" {
+			t.Fatalf("confirmed failure did not switch: %v", got)
+		}
+	})
+}
+
+func TestLateAutoResultCannotOverride(t *testing.T) {
+	for _, action := range []string{"disable", "offline", "stop"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := &selectorRuntime{probe: func(ctx context.Context, _ string) error {
+					<-ctx.Done()
+					return nil
+				}}
+				s := startTestSelector(t, r)
+				synctest.Wait()
+				var err error
+				want := 0
+				switch action {
+				case "disable":
+					err = s.StopAuto()
+					want = 1 // Only the explicit restore of the profile strategy.
+				case "offline":
+					err = s.UpdateNetwork(1, nil)
+				case "stop":
+					err = s.Stop(1000)
+				}
+				synctest.Wait()
+				if got := r.overrideTargets(); err != nil || len(got) != want || (want == 1 && got[0] != "") {
+					t.Fatalf("stale result after %s: %v, %v", action, got, err)
+				}
+			})
+		})
+	}
+}
+
+func startTestSelector(t *testing.T, r *selectorRuntime) *Session {
+	t.Helper()
+	pipe, err := NewPacketPipe(1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pipe.Close)
+	s, err := Start(&Profile{start: func(context.Context, engine.Port, engine.Underlay, int) (engine.Runtime, error) {
+		return r, nil
+	}}, pipe, testLink{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Stop(1000) })
+	waitState(t, s, "running")
+	if err := s.StartAuto("balance", "https://probe.test/", 204); err != nil {
+		t.Fatal(err)
+	}
+	return s
 }
 func (r *selectorRuntime) overrideTargets() []string {
 	r.mu.Lock()

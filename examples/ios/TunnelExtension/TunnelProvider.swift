@@ -23,7 +23,8 @@ final class TunnelProvider: NEPacketTunnelProvider {
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         lifecycleQueue.async { [weak self] in
-            self?.beginStart(completionHandler)
+            guard let self else { return completionHandler(ProviderError.cancelled) }
+            self.beginStart(completionHandler)
         }
     }
 
@@ -65,10 +66,15 @@ final class TunnelProvider: NEPacketTunnelProvider {
             let settings = try TunnelSettings.make(from: plan)
             let pending = PendingStart(profile: profile, mtu: plan.mtu, completion: completion)
             pendingStart = pending
+            let id = pending.id
+            lifecycleQueue.asyncAfter(deadline: .now() + .seconds(15)) { [weak self] in
+                guard let self, self.pendingStart?.id == id else { return }
+                self.failStart(ProviderError.startTimeout)
+            }
 
             setTunnelNetworkSettings(settings) { [weak self] error in
                 self?.lifecycleQueue.async {
-                    guard let self, self.pendingStart?.id == pending.id else { return }
+                    guard let self, self.pendingStart?.id == id else { return }
                     guard error == nil else {
                         self.completePending(error)
                         return
@@ -98,7 +104,11 @@ final class TunnelProvider: NEPacketTunnelProvider {
             do {
                 try session.updateNetwork(epoch: epoch, link: link)
             } catch {
-                cancelTunnelWithError(error)
+                if pendingStart != nil {
+                    failStart(error)
+                } else {
+                    cancelTunnelWithError(error)
+                }
             }
             return
         }
@@ -113,10 +123,41 @@ final class TunnelProvider: NEPacketTunnelProvider {
 
         do {
             try session.start(profile: pendingStart.profile, mtu: pendingStart.mtu, link: link)
-            completePending(nil)
+            checkStartup(pendingStart.id)
         } catch {
-            underlay?.stop()
-            underlay = nil
+            failStart(error)
+        }
+    }
+
+    private struct StartupState: Decodable {
+        let status: String
+        let error: String?
+    }
+
+    private func checkStartup(_ id: UUID) {
+        guard pendingStart?.id == id else { return }
+        guard let json = session.state(),
+              let state = try? JSONDecoder().decode(StartupState.self, from: Data(json.utf8)) else {
+            failStart(ProviderError.invalidState)
+            return
+        }
+        switch state.status {
+        case "running": completePending(nil)
+        case "failed": failStart(TunnelCoreError.bridge(state.error ?? "Engine start failed."))
+        default:
+            lifecycleQueue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+                self?.checkStartup(id)
+            }
+        }
+    }
+
+    private func failStart(_ reason: Error) {
+        underlay?.stop()
+        underlay = nil
+        do {
+            try session.stop()
+            completePending(reason)
+        } catch {
             completePending(error)
         }
     }
@@ -131,6 +172,8 @@ final class TunnelProvider: NEPacketTunnelProvider {
 private enum ProviderError: LocalizedError {
     case cancelled
     case noUsableNetwork
+    case startTimeout
+    case invalidState
 
     var errorDescription: String? {
         switch self {
@@ -138,6 +181,10 @@ private enum ProviderError: LocalizedError {
             return "The tunnel was stopped before it finished starting."
         case .noUsableNetwork:
             return "No usable physical network is available."
+        case .startTimeout:
+            return "The tunnel did not start in time."
+        case .invalidState:
+            return "The tunnel returned an invalid state."
         }
     }
 }

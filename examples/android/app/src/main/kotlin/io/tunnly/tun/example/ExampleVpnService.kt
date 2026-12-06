@@ -31,19 +31,22 @@ class ExampleVpnService : VpnService() {
     private var nativeSession: TunnelSession? = null
     private var tun: ParcelFileDescriptor? = null
     private var physicalNetwork: Network? = null
+    private val availableNetworks = linkedMapOf<Network, LinkProperties>()
     private var epoch = 0L
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = enqueue { useNetwork(network, force = false) }
-
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
-            enqueue { useNetwork(network, force = true) }
+            enqueue {
+                if (availableNetworks.put(network, linkProperties) == linkProperties) return@enqueue
+                if (physicalNetwork == null || network == physicalNetwork || network == currentPhysicalNetwork()) {
+                    useNetwork(network)
+                }
+            }
 
         override fun onLost(network: Network) = enqueue {
+            availableNetworks.remove(network)
             if (network == physicalNetwork) {
-                physicalNetwork = null
-                nativeSession?.let { TunnlyTun.updateNetwork(it, ++epoch, null) }
-                setUnderlyingNetworks(null)
+                useNetwork(currentPhysicalNetwork()?.takeIf { it != network } ?: availableNetworks.keys.firstOrNull())
             }
         }
     }
@@ -57,7 +60,6 @@ class ExampleVpnService : VpnService() {
                 .build(),
             networkCallback,
         )
-        physicalNetwork = currentPhysicalNetwork()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -103,9 +105,10 @@ class ExampleVpnService : VpnService() {
         try {
             val profile = TunnlyTun.prepare(request.kind, request.rawProfile, request.assets)
             val plan = VpnPlan.parse(request.interfacePlanJson ?: profile.networkPlanJSON())
+            val network = physicalNetwork ?: currentPhysicalNetwork() ?: error("No physical network")
+            physicalNetwork = network
             val descriptor = establish(plan)
             tun = descriptor
-            val network = physicalNetwork ?: error("No physical network")
             nativeSession = TunnlyTun.start(profile, descriptor, plan.mtu, AndroidLink(this, network))
             setUnderlyingNetworks(arrayOf(network))
         } catch (_: Exception) {
@@ -115,11 +118,10 @@ class ExampleVpnService : VpnService() {
         }
     }
 
-    private fun useNetwork(network: Network, force: Boolean) {
-        if (!isPhysical(network) || (!force && network == physicalNetwork)) return
+    private fun useNetwork(network: Network?) {
         physicalNetwork = network
-        nativeSession?.let { TunnlyTun.updateNetwork(it, ++epoch, AndroidLink(this, network)) }
-        setUnderlyingNetworks(arrayOf(network))
+        nativeSession?.let { TunnlyTun.updateNetwork(it, ++epoch, network?.let { next -> AndroidLink(this, next) }) }
+        setUnderlyingNetworks(network?.let { arrayOf(it) })
     }
 
     private fun closeSession() {
@@ -157,7 +159,7 @@ class ExampleVpnService : VpnService() {
         }
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_warning)
-            .setContentTitle("Tunnly tunnel is active")
+            .setContentTitle("Tunnly Tun example")
             .build()
     }
 

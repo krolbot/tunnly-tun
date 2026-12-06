@@ -61,6 +61,10 @@ func (s *Session) NewProbe(tag, raw string, status, timeoutMs int) (*Probe, erro
 		defer s.mu.Unlock()
 		if s.current != a || a.ctx.Err() != nil {
 			err = engine.ErrCancelled
+		} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = engine.ErrTimeout
+		} else if ctx.Err() != nil {
+			err = engine.ErrCancelled
 		}
 		if err != nil {
 			p.err = errors.New(code(err))
@@ -164,17 +168,8 @@ func (s *Session) autoLoop(ctx context.Context, a *attempt, m *autoConfig, r sel
 		return e == nil && c.Err() == nil
 	}
 	for ctx.Err() == nil {
-		if active != "" && check(ctx, active) {
+		if active != "" && (check(ctx, active) || (ctx.Err() == nil && check(ctx, active))) {
 			if !s.autoUpdate(a, m, ctx, active, nil) || !pause(ctx, 30*time.Second) {
-				return
-			}
-			continue
-		}
-		if active != "" && (ctx.Err() != nil || check(ctx, active)) {
-			if ctx.Err() != nil {
-				return
-			}
-			if !pause(ctx, 30*time.Second) {
 				return
 			}
 			continue
@@ -184,6 +179,9 @@ func (s *Session) autoLoop(ctx context.Context, a *attempt, m *autoConfig, r sel
 		for n := 0; n < len(tags) && window.Err() == nil; n++ {
 			tag := tags[pos]
 			pos = (pos + 1) % len(tags)
+			if tag == active {
+				continue
+			}
 			if check(window, tag) {
 				found = tag
 				break

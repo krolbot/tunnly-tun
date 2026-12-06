@@ -35,6 +35,7 @@ func TestPrepareStartProbeAndOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
+	holding, released := make(chan struct{}, 2), make(chan struct{}, 2)
 	go func() {
 		for {
 			connection, err := listener.Accept()
@@ -47,7 +48,13 @@ func TestPrepareStartProbeAndOverride(t *testing.T) {
 				if err == nil {
 					_ = request.Body.Close()
 					if request.URL.Path == "/hold" {
+						holding <- struct{}{}
 						_, _ = io.Copy(io.Discard, connection)
+						released <- struct{}{}
+						return
+					}
+					if request.URL.Path == "/redirect" {
+						_, _ = io.WriteString(connection, "HTTP/1.1 302 Found\r\nLocation: /probe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 						return
 					}
 					_, _ = io.WriteString(connection, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -93,11 +100,50 @@ func TestPrepareStartProbeAndOverride(t *testing.T) {
 	if _, err := runtime.Probe(context.Background(), "out-b", url, http.StatusNoContent); !errors.Is(err, engine.ErrProbe) {
 		t.Fatalf("blocked outbound fell back: %v", err)
 	}
-	probeCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	_, err = runtime.Probe(probeCtx, "direct", "https://"+listener.Addr().String()+"/hold", http.StatusNoContent)
-	if !errors.Is(err, engine.ErrTimeout) {
-		t.Fatalf("got %v, want timeout", err)
+	if _, err := runtime.Probe(context.Background(), "absent", url, 204); !errors.Is(err, engine.ErrNoCandidate) {
+		t.Fatalf("unknown outbound: %v", err)
+	}
+	if _, err := runtime.Probe(context.Background(), "direct", url, 200); !errors.Is(err, engine.ErrProbe) {
+		t.Fatalf("wrong HTTP status: %v", err)
+	}
+	holdURL := "https://" + listener.Addr().String() + "/hold"
+	redirectURL := "https://" + listener.Addr().String() + "/redirect"
+	if _, err := runtime.Probe(context.Background(), "direct", redirectURL, 204); !errors.Is(err, engine.ErrProbe) {
+		t.Fatalf("redirect was followed: %v", err)
+	}
+	for _, want := range []error{engine.ErrCancelled, engine.ErrTimeout} {
+		limit := 2 * time.Second
+		if want == engine.ErrTimeout {
+			limit = 250 * time.Millisecond
+		}
+		probeCtx, cancel := context.WithTimeout(context.Background(), limit)
+		done := make(chan error, 1)
+		go func() {
+			_, err := runtime.Probe(probeCtx, "direct", holdURL, 204)
+			done <- err
+		}()
+		select {
+		case <-holding:
+		case <-probeCtx.Done():
+			cancel()
+			t.Fatal("probe did not reach blocked read")
+		}
+		if want == engine.ErrCancelled {
+			cancel()
+		}
+		if err := <-done; !errors.Is(err, want) {
+			cancel()
+			t.Fatalf("got %v, want %v", err, want)
+		}
+		cancel()
+		select {
+		case <-released:
+		case <-time.After(2 * time.Second):
+			t.Fatal("stalled probe left the outbound socket open")
+		}
+	}
+	if _, err := runtime.Probe(context.Background(), "direct", url, 204); err != nil {
+		t.Fatalf("core unusable after cancelled probes: %v", err)
 	}
 	underlay.mu.Lock()
 	protected := underlay.protected
