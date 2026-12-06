@@ -257,7 +257,7 @@ func (c *writeObservedConn) Write(data []byte) (int, error) {
 }
 
 func TestPrepareRejectsUnsupportedTunMetadata(t *testing.T) {
-	_, err := Prepare(`{"inbounds":[{"protocol":"tun","tag":"tun","settings":{"gateway":["10.0.0.1"]},"sniffing":{"domainsExcluded":["domain:example.com"]}}],"outbounds":[{"protocol":"freedom"}]}`, "")
+	_, err := Prepare(`{"dns":{"servers":["192.0.2.53"]},"inbounds":[{"protocol":"tun","tag":"tun","settings":{"gateway":["10.0.0.1"]},"sniffing":{"domainsExcluded":["domain:example.com"]}}],"outbounds":[{"protocol":"freedom"}]}`, "")
 	if !errors.Is(err, engine.ErrUnsupported) {
 		t.Fatalf("got %v, want unsupported", err)
 	}
@@ -394,6 +394,7 @@ func testHostAddress(t *testing.T) netip.Addr {
 
 func packetProfile(redirect string) string {
 	return fmt.Sprintf(`{
+		"dns":{"servers":["192.0.2.53"]},
 		"inbounds":[{"protocol":"tun","tag":"required-tun-tag","settings":{"gateway":["10.0.0.1"]}}],
 		"outbounds":[{"protocol":"blackhole","tag":"default-blocked"},{"protocol":"freedom","tag":"packet-a"},
 			{"protocol":"freedom","tag":"packet-b","settings":{"redirect":%q}}],
@@ -541,6 +542,7 @@ func (*testUnderlay) Resolve(context.Context, string) ([]netip.Addr, error) { re
 
 func testProfile(redirect string) string {
 	return fmt.Sprintf(`{
+		"dns":{"servers":["192.0.2.53"]},
 		"inbounds":[{"protocol":"tun","tag":"tun","settings":{"gateway":["10.0.0.1"]}}],
 		"outbounds":[
 			{"protocol":"freedom","tag":"direct"},

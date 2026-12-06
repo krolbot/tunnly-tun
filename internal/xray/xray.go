@@ -29,6 +29,7 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
 	_ "github.com/xtls/xray-core/main/distro/all"
@@ -84,7 +85,20 @@ func Prepare(raw, assets string) (*Profile, error) {
 	if err := json.Unmarshal([]byte(raw), &document); err != nil {
 		return nil, configError("invalid JSON")
 	}
+	// Match Xray's case-insensitive top-level field decoding, without ambiguous aliases.
+	fields := make(map[string]json.RawMessage, len(document))
+	for key, value := range document {
+		key = strings.ToLower(key)
+		if _, present := fields[key]; present {
+			return nil, configError("ambiguous top-level fields")
+		}
+		fields[key] = value
+	}
+	document = fields
 	if err := validateOutbounds(document); err != nil {
+		return nil, err
+	}
+	if err := validateDNS(document["dns"]); err != nil {
 		return nil, err
 	}
 	var profile rawProfile
@@ -131,6 +145,11 @@ func Prepare(raw, assets string) (*Profile, error) {
 			return nil, unsupported("server feature")
 		}
 	}
+	for _, key := range []string{"env", "transport"} {
+		if value := document[key]; len(value) != 0 && string(value) != "null" {
+			return nil, unsupported("global Xray configuration")
+		}
+	}
 	document["log"] = json.RawMessage(`{"loglevel":"none","access":"none","error":"none"}`)
 	var routingConfig struct {
 		Balancers []struct {
@@ -167,6 +186,7 @@ func validateOutbounds(document map[string]json.RawMessage) error {
 	var outbounds []struct {
 		Protocol       string          `json:"protocol"`
 		StreamSettings json.RawMessage `json:"streamSettings"`
+		Settings       json.RawMessage `json:"settings"`
 		SendThrough    string
 	}
 	if err := json.Unmarshal(document["outbounds"], &outbounds); err != nil || len(outbounds) == 0 {
@@ -181,28 +201,84 @@ func validateOutbounds(document map[string]json.RawMessage) error {
 		if outbound.SendThrough != "" {
 			return unsupported("source address override")
 		}
+		if outbound.Protocol == "freedom" && len(outbound.Settings) > 0 {
+			var settings struct{ FinalRules []json.RawMessage }
+			if json.Unmarshal(outbound.Settings, &settings) != nil {
+				return configError("freedom settings")
+			}
+			if len(settings.FinalRules) != 0 {
+				return unsupported("freedom final rules use system DNS")
+			}
+		}
 		if len(outbound.StreamSettings) != 0 && string(outbound.StreamSettings) != "null" {
 			var stream struct {
-				Network string
-				Sockopt map[string]json.RawMessage
+				Network   string
+				Sockopt   map[string]json.RawMessage
+				FinalMask json.RawMessage
 			}
 			if json.Unmarshal(outbound.StreamSettings, &stream) != nil {
 				return configError("stream settings")
 			}
 			switch stream.Network {
-			case "", "tcp", "raw", "ws", "websocket", "grpc", "httpupgrade":
+			case "", "tcp", "raw", "ws", "websocket", "httpupgrade":
+			case "grpc":
+				return unsupported("gRPC clients outlive the session")
 			default:
 				return unsupported("outbound transport network")
+			}
+			if len(stream.FinalMask) != 0 && string(stream.FinalMask) != "null" {
+				return unsupported("transport masks require a separate underlay audit")
 			}
 			for k := range stream.Sockopt {
 				switch strings.ToLower(k) {
 				case "interface", "mark", "customsockopt", "customsockopts":
 					return unsupported("socket path override")
+				case "addressportstrategy":
+					return unsupported("SRV/TXT lookup uses system DNS")
 				}
 			}
 		}
 	}
 	return nil
+}
+
+func validateDNS(value json.RawMessage) error {
+	var config struct{ Servers []json.RawMessage }
+	if len(value) != 0 && json.Unmarshal(value, &config) != nil {
+		return configError("invalid DNS configuration")
+	}
+	if len(config.Servers) == 0 {
+		return unsupported("explicit Xray DNS servers required")
+	}
+	for _, server := range config.Servers {
+		var address string
+		if json.Unmarshal(server, &address) != nil {
+			var item struct{ Address string }
+			if json.Unmarshal(server, &item) != nil {
+				return configError("invalid DNS server")
+			}
+			address = item.Address
+		}
+		if literalDNSIP(address) || strings.EqualFold(address, "fakedns") {
+			continue
+		}
+		if u, err := url.Parse(address); err == nil && u.User == nil && literalDNSIP(u.Hostname()) {
+			switch u.Scheme {
+			case "tcp", "https", "h2c": // These modes go through the Xray dispatcher.
+				continue
+			}
+		}
+		return unsupported("DNS requires a routed literal IP or FakeDNS")
+	}
+	return nil
+}
+
+func literalDNSIP(value string) bool {
+	if len(value) > 2 && value[0] == '[' && value[len(value)-1] == ']' {
+		value = value[1 : len(value)-1]
+	}
+	ip, err := netip.ParseAddr(value)
+	return err == nil && ip.Zone() == "" && !ip.Is4In6()
 }
 
 func parseInbound(item rawInbound) (inbound, error) {
@@ -364,6 +440,10 @@ func (p *Profile) Start(ctx context.Context, port engine.Port, underlay engine.U
 	runtime.instance, err = core.NewWithContext(runtimeCtx, config)
 	if err != nil {
 		return runtime.startFailure(fmt.Errorf("%w: Xray initialization", engine.ErrStart))
+	}
+	resolver, ok := runtime.instance.GetFeature(dns.ClientType()).(interface{ MayUseSystemResolver() bool })
+	if !ok || resolver.MayUseSystemResolver() {
+		return runtime.startFailure(unsupported("Xray DNS can use the system resolver"))
 	}
 	if err := runtime.instance.Start(); err != nil {
 		return runtime.startFailure(fmt.Errorf("%w: Xray start", engine.ErrStart))

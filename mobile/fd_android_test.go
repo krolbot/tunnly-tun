@@ -16,7 +16,7 @@ func TestStartFDLeavesDescriptorAndFlagsWithHost(t *testing.T) {
 	}
 	host, peer := fds[0], fds[1]
 	t.Cleanup(func() { _ = unix.Close(host); _ = unix.Close(peer) })
-	profile, err := Prepare("xray", `{"inbounds":[{"protocol":"tun","tag":"test","settings":{"gateway":["198.18.0.1"]}}],"outbounds":[{"protocol":"blackhole"}]}`, "")
+	profile, err := Prepare("xray", `{"dns":{"servers":["192.0.2.53"]},"inbounds":[{"protocol":"tun","tag":"test","settings":{"gateway":["198.18.0.1"]}}],"outbounds":[{"protocol":"blackhole"}]}`, "")
 	if err != nil {
 		t.Fatal(err)
 	}

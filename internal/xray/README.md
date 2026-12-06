@@ -8,14 +8,16 @@
 | --- | --- |
 | TUN inbound | One tagged inbound; literal IPv4/IPv6 `settings.gateway`; host owns the system TUN |
 | Outbounds | `freedom`, `blackhole`, `dns`, `vless`, `vmess`, `trojan`, `shadowsocks`, `socks`, `http` |
-| Transport validation | `raw`/`tcp`, `ws`, `grpc`, and `httpupgrade`; explicit source address, interface and routing-mark overrides are rejected |
+| Transport validation | `raw`/`tcp`, `ws`/`websocket`, and `httpupgrade`; explicit source address, interface and routing-mark overrides are rejected |
 | Routing | Xray routing rules, tagged direct outbounds, one balancer candidate set and override |
-| DNS | Xray DNS policy for user traffic; DNS upstreams must use literal IP addresses |
+| DNS | Non-empty `dns.servers`: literal IPs for UDP; `tcp`, `https`, or `h2c` URLs with literal IP hosts; `fakedns` when configured. Xray retains its DNS routing rules. |
 | Sniffing | `enabled`, `destOverride`, `metadataOnly`, `routeOnly`; exclusion lists are rejected |
 | Probe | One TLS-verified HTTPS GET through an exact existing outbound tag; expected status only, redirects fail |
 | IP | IPv4 and IPv6 packet gateway addresses; IPv4-mapped IPv6 is rejected |
 
-The adapter installs one process-wide Xray socket controller while a runtime owns it. Every socket is passed to `engine.Underlay.Protect` before use; a missing port, underlay, or MTU fails startup. The system dialer resolves a domain on the current host underlay before dialing a literal IP; the original Xray config and TLS identity are unchanged. Xray DNS policy for tunnel traffic is distinct from this underlay resolver. Allowlisted remote transports still require validation on both mobile platforms.
+The adapter passes supported outbound sockets to `engine.Underlay.Protect` before use; a missing port, underlay, or MTU fails startup. The system dialer resolves a domain on the current host underlay before dialing a literal IP; the original Xray config and TLS identity are unchanged. Xray DNS policy for tunnel traffic is distinct from this underlay resolver. For example, `"dns": {"servers": ["1.1.1.1"]}` selects a routed UDP resolver. Omitted or empty `dns.servers`, `localhost`, and `+local` DNS modes are rejected rather than falling back to the process resolver. So are `sockopt.addressPortStrategy` and `freedom.finalRules`, which can call that resolver independently.
+
+gRPC is not supported by this adapter: the pinned Xray release retains a process-wide client after a stream closes. Global `env`/`transport` overrides and transport masks are also not supported. These restrictions apply at preparation, before a session opens a socket.
 
 `Profile.Plan()` is deliberately empty because Xray has no system interface addresses, routes, DNS, or MTU for the host to apply.
 

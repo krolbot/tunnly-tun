@@ -10,8 +10,63 @@ import (
 
 	"github.com/krolbot/tunnly-tun/internal/engine"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/infra/conf"
 	"github.com/xtls/xray-core/transport/internet"
 )
+
+func TestPrepareRejectsPathsOutsideSessionControl(t *testing.T) {
+	raw := packetProfile("127.0.0.1:53")
+	for _, tt := range []struct{ name, old, new string }{
+		{"implicit DNS", `"dns":{"servers":["192.0.2.53"]},`, ``},
+		{"empty DNS", `["192.0.2.53"]`, `[]`},
+		{"local DNS", `["192.0.2.53"]`, `["192.0.2.53",{"address":"localhost"}]`},
+		{"local DoQ", `["192.0.2.53"]`, `["quic+local://192.0.2.53"]`},
+		{"gRPC", `"tag":"packet-a"`, `"tag":"packet-a","streamSettings":{"network":"grpc"}`},
+		{"socket SRV", `"tag":"packet-a"`, `"tag":"packet-a","streamSettings":{"sockopt":{"addressPortStrategy":"SrvPortOnly"}}`},
+		{"freedom fallback", `"tag":"packet-a"`, `"tag":"packet-a","settings":{"finalRules":[{"action":"block","ip":["127.0.0.1"]}]}`},
+		{"mask", `"tag":"packet-a"`, `"tag":"packet-a","streamSettings":{"FinalMask":{}}`},
+		{"global config", `"dns":`, `"Env":{},"dns":`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := Prepare(strings.Replace(raw, tt.old, tt.new, 1), ""); !errors.Is(err, engine.ErrUnsupported) {
+				t.Fatalf("expected unsupported configuration, got %v", err)
+			}
+		})
+	}
+}
+
+func TestAcceptedTCPTransportsRespectSocketDenial(t *testing.T) {
+	profile, err := Prepare(packetProfile("127.0.0.1:53"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	underlay := &deniedUnderlay{}
+	runtime, err := profile.Start(context.Background(), newPacketTestPort(), underlay, 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+	for _, network := range []conf.TransportProtocol{"raw", "tcp", "ws", "websocket", "httpupgrade"} {
+		t.Run(string(network), func(t *testing.T) {
+			before := underlay.calls.Load()
+			stream, err := (&conf.StreamConfig{Network: &network}).Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			settings, err := internet.ToMemoryStreamConfig(stream)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := internet.Dial(runtime.ctx, xnet.TCPDestination(xnet.LocalHostIP, 80), settings)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if conn != nil || !errors.Is(err, engine.ErrUnderlay) || underlay.calls.Load() != before+1 {
+				t.Fatalf("expected one host denial and no socket, got conn=%t err=%v", conn != nil, err)
+			}
+		})
+	}
+}
 
 func TestStartRejectsMissingGeodataWithoutExposingProfile(t *testing.T) {
 	const marker = "tunnly-geodata-test-marker"
