@@ -11,19 +11,22 @@ jobs:
     timeout-minutes: 30
     env:
       GOTOOLCHAIN: local
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-go@7b8cf10d4e4a01d4992d18a89f4d7dc5a3e6d6f4 # v4
-        with:
-          go-version-file: go.mod
-          cache: false
+      - run: bash scripts/install-ci-go.sh "$RUNNER_TEMP/go-sdk"
+      - run: test "$(xcodebuild -version)" = $'Xcode 16.4\nBuild version 16F6'
       - run: scripts/build-apple.sh
       - run: |
+          set -euo pipefail
           brew install xcodegen
-          cp -R dist/TunnlyTunApple.xcframework examples/ios/Frameworks/
-          cd examples/ios
+          consumer=$(mktemp -d)
+          trap 'rm -rf -- "$consumer"' EXIT
+          git archive HEAD examples/ios | tar -xf - -C "$consumer"
+          cp -R dist/TunnlyTunApple.xcframework "$consumer/examples/ios/Frameworks/"
+          cd "$consumer/examples/ios"
           xcodegen generate
-          xcodebuild -project TunnlyTunHost.xcodeproj -scheme Host -configuration Release -sdk iphoneos -archivePath ../../dist/TunnlyTunHost.xcarchive archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          xcodebuild -project TunnlyTunHost.xcodeproj -scheme Host -configuration Release -sdk iphoneos -archivePath "$RUNNER_TEMP/TunnlyTunHost.xcarchive" archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: apple-sdk-${{ github.sha }}

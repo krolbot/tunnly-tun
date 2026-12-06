@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
+import re
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
@@ -39,6 +41,57 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def toolchain(platform, goroot):
+    tools: dict[str, object] = {"goBinarySha256": digest(goroot / "bin/go")}
+    for tool in ("go", "gradle") if platform == "android" else ("go",):
+        if checksum := os.environ.get(f"{tool.upper()}_ARCHIVE_SHA256"):
+            if not re.fullmatch(r"[0-9a-f]{64}", checksum):
+                raise ValueError(f"Invalid {tool} archive checksum")
+            tools[f"{tool}ArchiveSha256"] = checksum
+    if platform == "android":
+        sdk = Path(os.environ["ANDROID_HOME"])
+        ndk = Path(os.environ.get("ANDROID_NDK_HOME", sdk / "ndk/28.2.13676358"))
+        sdk_platform = sdk / "platforms/android-35"
+        gradle_path, java_path = shutil.which("gradle"), shutil.which("java")
+        if not gradle_path or not java_path:
+            raise ValueError("Gradle and Java must be on PATH")
+        gradle = Path(gradle_path).resolve().parents[1]
+        core, = (gradle / "lib").glob("gradle-core-[0-9]*.jar")
+        clang, = ndk.glob("toolchains/llvm/prebuilt/*/bin/clang")
+        tools.update({"java": command("java", "--version").splitlines()[0],
+                      "javaBinarySha256": digest(Path(java_path)),
+                      "gradle": core.stem.removeprefix("gradle-core-"),
+                      "gradleCoreSha256": digest(core),
+                      "androidPlatform": (sdk_platform / "source.properties").read_text().splitlines(),
+                      "androidJarSha256": digest(sdk_platform / "android.jar"),
+                      "ndk": (ndk / "source.properties").read_text().splitlines(),
+                      "clangSha256": digest(clang)})
+    else:
+        tools.update({"xcode": command("xcodebuild", "-version").splitlines(),
+                      "swiftcSha256": digest(Path(command("xcrun", "--find", "swiftc"))),
+                      "sdk": {sdk: {"version": command("xcrun", "--sdk", sdk, "--show-sdk-version"),
+                                    "settingsSha256": digest(Path(command("xcrun", "--sdk", sdk, "--show-sdk-path")) / "SDKSettings.json")}
+                              for sdk in ("iphoneos", "iphonesimulator")}})
+    return tools
+
+
+def verify_apple(artifact):
+    plist = plistlib.loads((artifact / "Info.plist").read_bytes())
+    expected = {"ios-arm64": {"arm64"}, "ios-arm64_x86_64-simulator": {"arm64", "x86_64"}}
+    declared = {lib["LibraryIdentifier"]: set(lib["SupportedArchitectures"]) for lib in plist["AvailableLibraries"]}
+    if declared != expected:
+        raise ValueError(f"Unexpected XCFramework slices: {declared}")
+    binaries = {artifact / slice_id / "TunnlyTunApple.framework/TunnlyTunApple" for slice_id in expected}
+    for binary in binaries:
+        archs = set(command("xcrun", "lipo", "-archs", str(binary)).split())
+        if archs != expected[binary.parent.parent.name]:
+            raise ValueError(f"Unexpected Mach-O architectures: {binary}: {archs}")
+    for file in artifact.rglob("*"):
+        if file.is_file() and file not in binaries and file.suffix not in {
+                ".plist", ".swiftmodule", ".swiftinterface", ".swiftdoc", ".json", ".abi", ".swiftsourceinfo"}:
+            raise ValueError(f"Unexpected XCFramework file: {file}")
+
+
 def verify_android(artifact):
     with zipfile.ZipFile(artifact) as aar:
         sdk = ET.fromstring(aar.read("AndroidManifest.xml")).find("uses-sdk")
@@ -67,8 +120,8 @@ def main():
     artifact = dist / (f"{name}.aar" if platform == "android" else f"{name}.xcframework")
     if platform == "android":
         verify_android(artifact)
-    elif not (artifact / "Info.plist").is_file():
-        raise ValueError("Missing XCFramework")
+    else:
+        verify_apple(artifact)
     graphs, dependencies = {}, {}
     for arch in TARGETS[platform]:
         graphs[arch] = []
@@ -76,15 +129,19 @@ def main():
             key = path + "@" + version
             graphs[arch].append(key)
             dependencies[key] = Path(directory)
+    goroot = Path(command("go", "env", "GOROOT"))
+    checksums = {(path, version): checksum for path, version, checksum in
+                 (line.split() for line in (ROOT / "go.sum").read_text().splitlines())}
+    command("go", "mod", "verify")
     inventory = {"sourceCommit": command("git", "rev-parse", "HEAD"), "go": command("go", "version"),
-                 "platform": platform, "goPackageDependencyGraphs": graphs, "modules": []}
+                 "platform": platform, "toolchain": toolchain(platform, goroot),
+                 "goPackageDependencyGraphs": graphs, "modules": []}
     status = command("git", "status", "--porcelain", "--untracked-files=all")
     if status:
         raise ValueError(f"Build source has uncommitted changes:\n{status}")
     with zipfile.ZipFile(dist / f"{name}.zip", "w", zipfile.ZIP_DEFLATED) as bundle:
-        for file in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        for file in ("LICENSE", "THIRD_PARTY_NOTICES.md", "go.mod", "go.sum"):
             bundle.write(ROOT / file, file)
-        goroot = Path(command("go", "env", "GOROOT"))
         for file in notices(goroot):
             if file.is_file():
                 bundle.write(file, "licenses/go/" + file.relative_to(goroot).as_posix())
@@ -94,7 +151,11 @@ def main():
             files = [file for file in notices(directory) if file.is_file()]
             if not files:
                 raise ValueError(f"No license notices for {key}")
-            inventory["modules"].append({"moduleVersion": key, "source": f"https://proxy.golang.org/{module}/@v/{version}.zip"})
+            path, raw_version = key.rsplit("@", 1)
+            inventory["modules"].append({"moduleVersion": key, "goSum": checksums[path, raw_version],
+                                         "source": f"https://proxy.golang.org/{module}/@v/{version}.zip"})
+            if path == "github.com/juju/ratelimit":
+                bundle.write(ROOT / "licenses/GPL-3.0.txt", "licenses/" + key + "/GPL-3.0.txt")
             for file in files:
                 bundle.write(file, "licenses/" + key + "/" + file.relative_to(directory).as_posix())
         files = [artifact] if artifact.is_file() else sorted(p for p in artifact.rglob("*") if p.is_file())

@@ -11,14 +11,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-go@7b8cf10d4e4a01d4992d18a89f4d7dc5a3e6d6f4 # v4
-        with:
-          go-version-file: go.mod
-          cache: false
+      - run: bash scripts/install-ci-go.sh "$RUNNER_TEMP/go-sdk"
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '17.0.21+2'
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
         with:
           packages: 'platforms;android-35 ndk;28.2.13676358'
@@ -28,6 +25,7 @@ jobs:
           printf 'ANDROID_NDK_HOME=%s/ndk/28.2.13676358\n' "$ANDROID_HOME" >> "$GITHUB_ENV"
           curl --fail --location --silent --show-error https://services.gradle.org/distributions/gradle-9.5.1-bin.zip -o "$RUNNER_TEMP/gradle.zip"
           printf '%s  %s\n' bafc141b619ad6350fd975fc903156dd5c151998cc8b058e8c1044ab5f7b031f "$RUNNER_TEMP/gradle.zip" | sha256sum -c -
+          printf 'GRADLE_ARCHIVE_SHA256=%s\n' bafc141b619ad6350fd975fc903156dd5c151998cc8b058e8c1044ab5f7b031f >> "$GITHUB_ENV"
           unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
           printf '%s\n' "$RUNNER_TEMP/gradle-9.5.1/bin" >> "$GITHUB_PATH"
       - run: scripts/build-android.sh

@@ -15,9 +15,11 @@ steps:
         trap 'rm -rf "$tools"' EXIT
         curl --fail --location --silent --show-error https://go.dev/dl/go1.27.4.linux-amd64.tar.gz -o "$tools/go.tar.gz"
         printf '%s  %s\n' 7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840 "$tools/go.tar.gz" | sha256sum -c -
+        export GO_ARCHIVE_SHA256=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
         tar -xzf "$tools/go.tar.gz" -C "$tools"
         curl --fail --location --silent --show-error https://services.gradle.org/distributions/gradle-9.5.1-bin.zip -o "$tools/gradle.zip"
         printf '%s  %s\n' bafc141b619ad6350fd975fc903156dd5c151998cc8b058e8c1044ab5f7b031f "$tools/gradle.zip" | sha256sum -c -
+        export GRADLE_ARCHIVE_SHA256=bafc141b619ad6350fd975fc903156dd5c151998cc8b058e8c1044ab5f7b031f
         unzip -q "$tools/gradle.zip" -d "$tools"
         export PATH="$tools/go/bin:$tools/gradle-9.5.1/bin:$PATH"
         sdkmanager --install 'platforms;android-35' 'ndk;28.2.13676358'
