@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: Apache-2.0
+package xray
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"encoding/pem"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/krolbot/tunnly-tun/internal/engine"
+)
+
+func TestPrepareStartProbeAndOverride(t *testing.T) {
+	caFile, certificate := testCertificate(t)
+	t.Setenv("SSL_CERT_FILE", caFile)
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			connection, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer connection.Close()
+				request, err := http.ReadRequest(bufio.NewReader(connection))
+				if err == nil {
+					_ = request.Body.Close()
+					if request.URL.Path == "/hold" {
+						_, _ = io.Copy(io.Discard, connection)
+						return
+					}
+					_, _ = io.WriteString(connection, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+				}
+			}()
+		}
+	}()
+
+	profile, err := Prepare(testProfile(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := &testPort{closed: make(chan struct{})}
+	underlay := &testUnderlay{}
+	runtime, err := profile.Start(context.Background(), port, underlay, 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+
+	candidates, err := runtime.Candidates("balance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 2 || candidates[0] != "out-a" || candidates[1] != "out-b" {
+		t.Fatalf("unexpected candidates: %v", candidates)
+	}
+	if err := runtime.Override("balance", "out-b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Override("balance", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	url := "https://" + listener.Addr().String() + "/probe"
+	latency, err := runtime.Probe(context.Background(), "direct", url, http.StatusNoContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if latency < 0 {
+		t.Fatalf("negative latency: %v", latency)
+	}
+	probeCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err = runtime.Probe(probeCtx, "direct", "https://"+listener.Addr().String()+"/hold", http.StatusNoContent)
+	if !errors.Is(err, engine.ErrTimeout) {
+		t.Fatalf("got %v, want timeout", err)
+	}
+	underlay.mu.Lock()
+	protected := underlay.protected
+	underlay.mu.Unlock()
+	if protected == 0 {
+		t.Fatal("probe socket was not protected")
+	}
+}
+
+func TestPrepareRejectsUnsupportedTunMetadata(t *testing.T) {
+	_, err := Prepare(`{"inbounds":[{"protocol":"tun","tag":"tun","settings":{"gateway":["10.0.0.1"]},"sniffing":{"domainsExcluded":["domain:example.com"]}}],"outbounds":[{"protocol":"freedom"}]}`, "")
+	if !errors.Is(err, engine.ErrUnsupported) {
+		t.Fatalf("got %v, want unsupported", err)
+	}
+}
+
+func TestPacketStackRoutesTaggedTCPAndUDP(t *testing.T) {
+	destination := testHostAddress(t)
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IP(destination.AsSlice())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	go func() {
+		buffer := make([]byte, 128)
+		n, address, err := udp.ReadFromUDP(buffer)
+		if err == nil {
+			_, _ = udp.WriteToUDP(append([]byte("udp:"), buffer[:n]...), address)
+		}
+	}()
+
+	tcp, err := net.Listen("tcp4", net.JoinHostPort(destination.String(), "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	go func() {
+		connection, err := tcp.Accept()
+		if err != nil {
+			return
+		}
+		defer connection.Close()
+		request, err := http.ReadRequest(bufio.NewReader(connection))
+		if err == nil {
+			_ = request.Body.Close()
+			_, _ = io.WriteString(connection, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+		}
+	}()
+
+	profile, err := Prepare(packetProfile(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := newPacketTestPort()
+	runtime, err := profile.Start(context.Background(), port, &testUnderlay{}, 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+
+	source := netip.MustParseAddr("10.0.0.2")
+	loopback := destination
+	udpPayload := []byte("request")
+	port.in <- ipv4Packet(source, loopback, 17, udpSegment(43001, uint16(udp.LocalAddr().(*net.UDPAddr).Port), udpPayload))
+	packet := waitPacket(t, port, func(packet []byte) bool {
+		protocol, payload, ok := ipv4Payload(packet)
+		return ok && protocol == 17 && len(payload) >= 8 && bytes.Equal(payload[8:], append([]byte("udp:"), udpPayload...))
+	})
+	_, payload, _ := ipv4Payload(packet)
+	if got, want := binary.BigEndian.Uint16(payload[0:2]), uint16(udp.LocalAddr().(*net.UDPAddr).Port); got != want {
+		t.Fatalf("UDP source port = %d, want %d", got, want)
+	}
+
+	tcpAddress := tcp.Addr().(*net.TCPAddr)
+	clientPort, clientSequence := uint16(43002), uint32(100)
+	port.in <- ipv4Packet(source, loopback, 6, tcpSegment(source, loopback, clientPort, uint16(tcpAddress.Port), clientSequence, 0, 0x02, nil))
+	packet = waitPacket(t, port, func(packet []byte) bool {
+		protocol, payload, ok := ipv4Payload(packet)
+		return ok && protocol == 6 && len(payload) >= 20 && binary.BigEndian.Uint16(payload[2:4]) == clientPort && payload[13]&0x12 == 0x12
+	})
+	_, payload, _ = ipv4Payload(packet)
+	serverSequence := binary.BigEndian.Uint32(payload[4:8])
+	port.in <- ipv4Packet(source, loopback, 6, tcpSegment(source, loopback, clientPort, uint16(tcpAddress.Port), clientSequence+1, serverSequence+1, 0x10, nil))
+	port.in <- ipv4Packet(source, loopback, 6, tcpSegment(source, loopback, clientPort, uint16(tcpAddress.Port), clientSequence+1, serverSequence+1, 0x18, []byte("GET / HTTP/1.1\r\nHost: packet.test\r\nConnection: close\r\n\r\n")))
+
+	var response bytes.Buffer
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for !bytes.Contains(response.Bytes(), []byte("HTTP/1.1 200 OK")) {
+		select {
+		case packet := <-port.out:
+			protocol, payload, ok := ipv4Payload(packet)
+			if ok && protocol == 6 && len(payload) >= 20 && binary.BigEndian.Uint16(payload[2:4]) == clientPort {
+				offset := int(payload[12]>>4) * 4
+				if offset <= len(payload) {
+					response.Write(payload[offset:])
+				}
+			}
+		case <-deadline.C:
+			t.Fatalf("TCP response did not return through tagged TUN: %q", response.Bytes())
+		}
+	}
+}
+
+func testHostAddress(t *testing.T) netip.Addr {
+	t.Helper()
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addresses, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, address := range addresses {
+			prefix, err := netip.ParsePrefix(address.String())
+			if err == nil && prefix.Addr().Is4() && !prefix.Addr().IsLoopback() && !prefix.Addr().IsLinkLocalUnicast() {
+				return prefix.Addr()
+			}
+		}
+	}
+	t.Skip("no non-loopback IPv4 fixture address")
+	return netip.Addr{}
+}
+
+func packetProfile() string {
+	return `{
+		"inbounds":[{"protocol":"tun","tag":"required-tun-tag","settings":{"gateway":["10.0.0.1"]}}],
+		"outbounds":[{"protocol":"blackhole","tag":"default-blocked"},{"protocol":"freedom","tag":"packet-route"}],
+		"routing":{"rules":[{"type":"field","inboundTag":["required-tun-tag"],"outboundTag":"packet-route"}]}
+	}`
+}
+
+type packetTestPort struct {
+	in, out chan []byte
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func newPacketTestPort() *packetTestPort {
+	return &packetTestPort{in: make(chan []byte, 8), out: make(chan []byte, 32), closed: make(chan struct{})}
+}
+func (p *packetTestPort) ReadPacket(buffer []byte) (int, error) {
+	select {
+	case <-p.closed:
+		return 0, io.EOF
+	case packet := <-p.in:
+		return copy(buffer, packet), nil
+	}
+}
+func (p *packetTestPort) WritePacket(packet []byte) error {
+	select {
+	case <-p.closed:
+		return io.EOF
+	case p.out <- append([]byte(nil), packet...):
+		return nil
+	}
+}
+func (p *packetTestPort) Close() error { p.once.Do(func() { close(p.closed) }); return nil }
+
+func waitPacket(t *testing.T, port *packetTestPort, matches func([]byte) bool) []byte {
+	t.Helper()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case packet := <-port.out:
+			if matches(packet) {
+				return packet
+			}
+		case <-timer.C:
+			t.Fatal("expected packet did not return through TUN")
+		}
+	}
+}
+
+func ipv4Packet(source, destination netip.Addr, protocol byte, payload []byte) []byte {
+	packet := make([]byte, 20+len(payload))
+	packet[0], packet[8], packet[9] = 0x45, 64, protocol
+	binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
+	copy(packet[12:16], source.AsSlice())
+	copy(packet[16:20], destination.AsSlice())
+	binary.BigEndian.PutUint16(packet[10:12], checksum(packet[:20]))
+	copy(packet[20:], payload)
+	return packet
+}
+
+func ipv4Payload(packet []byte) (byte, []byte, bool) {
+	if len(packet) < 20 || packet[0]>>4 != 4 {
+		return 0, nil, false
+	}
+	header := int(packet[0]&0x0f) * 4
+	length := int(binary.BigEndian.Uint16(packet[2:4]))
+	if header < 20 || header > length || length > len(packet) {
+		return 0, nil, false
+	}
+	return packet[9], packet[header:length], true
+}
+
+func udpSegment(source, destination uint16, payload []byte) []byte {
+	segment := make([]byte, 8+len(payload))
+	binary.BigEndian.PutUint16(segment[0:2], source)
+	binary.BigEndian.PutUint16(segment[2:4], destination)
+	binary.BigEndian.PutUint16(segment[4:6], uint16(len(segment)))
+	copy(segment[8:], payload)
+	return segment
+}
+
+func tcpSegment(source, destination netip.Addr, sourcePort, destinationPort uint16, sequence, acknowledgement uint32, flags byte, payload []byte) []byte {
+	segment := make([]byte, 20+len(payload))
+	binary.BigEndian.PutUint16(segment[0:2], sourcePort)
+	binary.BigEndian.PutUint16(segment[2:4], destinationPort)
+	binary.BigEndian.PutUint32(segment[4:8], sequence)
+	binary.BigEndian.PutUint32(segment[8:12], acknowledgement)
+	segment[12], segment[13] = 0x50, flags
+	binary.BigEndian.PutUint16(segment[14:16], 65535)
+	copy(segment[20:], payload)
+	pseudo := make([]byte, 12+len(segment))
+	copy(pseudo[0:4], source.AsSlice())
+	copy(pseudo[4:8], destination.AsSlice())
+	pseudo[9] = 6
+	binary.BigEndian.PutUint16(pseudo[10:12], uint16(len(segment)))
+	copy(pseudo[12:], segment)
+	binary.BigEndian.PutUint16(segment[16:18], checksum(pseudo))
+	return segment
+}
+
+func checksum(data []byte) uint16 {
+	var sum uint32
+	for len(data) > 1 {
+		sum += uint32(binary.BigEndian.Uint16(data[:2]))
+		data = data[2:]
+	}
+	if len(data) == 1 {
+		sum += uint32(data[0]) << 8
+	}
+	for sum>>16 != 0 {
+		sum = sum>>16 + sum&0xffff
+	}
+	return ^uint16(sum)
+}
+
+type testPort struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (p *testPort) ReadPacket([]byte) (int, error) {
+	<-p.closed
+	return 0, io.EOF
+}
+func (*testPort) WritePacket([]byte) error { return nil }
+func (p *testPort) Close() error {
+	p.once.Do(func() { close(p.closed) })
+	return nil
+}
+
+type testUnderlay struct {
+	mu        sync.Mutex
+	protected int
+}
+
+func (u *testUnderlay) Protect(int) error {
+	u.mu.Lock()
+	u.protected++
+	u.mu.Unlock()
+	return nil
+}
+func (*testUnderlay) Resolve(context.Context, string) ([]netip.Addr, error) { return nil, nil }
+
+func testProfile() string {
+	return `{
+		"inbounds":[{"protocol":"tun","tag":"tun","settings":{"gateway":["10.0.0.1"]}}],
+		"outbounds":[
+			{"protocol":"freedom","tag":"direct"},
+			{"protocol":"freedom","tag":"out-a"},
+			{"protocol":"freedom","tag":"out-b"}
+		],
+		"routing":{
+			"balancers":[{"tag":"balance","selector":["out-"]}],
+			"rules":[{"type":"field","inboundTag":["tun"],"balancerTag":"balance"}]
+		}
+	}`
+}
+
+func testCertificate(t *testing.T) (string, tls.Certificate) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "127.0.0.1"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:             now.Add(-time.Minute),
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return caFile, certificate
+}

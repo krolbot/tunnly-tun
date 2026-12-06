@@ -1,0 +1,49 @@
+name: TunnlyTunHost
+options:
+  minimumXcodeGenVersion: 2.38.0
+  deploymentTarget:
+    iOS: "15.0"
+settings:
+  base:
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    SWIFT_VERSION: "5.0"
+    APP_GROUP_IDENTIFIER: group.com.example.tunnlytun.host
+    TUNNEL_EXTENSION_BUNDLE_IDENTIFIER: com.example.tunnlytun.host.tunnel
+    CODE_SIGN_STYLE: Automatic
+targets:
+  Host:
+    type: application
+    platform: iOS
+    sources:
+      - path: Host
+      - path: Shared
+    info:
+      path: Host/Info.plist
+    entitlements:
+      path: Host/Host.entitlements
+    dependencies:
+      - target: TunnelExtension
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.tunnlytun.host
+        INFOPLIST_FILE: Host/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Host/Host.entitlements
+  TunnelExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: TunnelExtension
+      - path: Shared
+    info:
+      path: TunnelExtension/Info.plist
+    entitlements:
+      path: TunnelExtension/TunnelExtension.entitlements
+    dependencies:
+      - framework: Frameworks/TunnlyTunApple.xcframework
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(TUNNEL_EXTENSION_BUNDLE_IDENTIFIER)
+        INFOPLIST_FILE: TunnelExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: TunnelExtension/TunnelExtension.entitlements

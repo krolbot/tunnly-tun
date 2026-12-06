@@ -1,0 +1,14 @@
+/dist/
+/.tools/
+**/.gradle/
+**/build/
+**/local.properties
+**/*.xcodeproj/xcuserdata/
+**/*.xcuserstate
+/examples/ios/TunnlyTunHost.xcodeproj/
+/examples/ios/Frameworks/*.xcframework/
+/android/library/libs/*.aar
+*.mobileprovision
+*.p12
+*.jks
+*.keystore

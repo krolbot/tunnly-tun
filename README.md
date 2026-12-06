@@ -1,0 +1,17 @@
+# Tunnly Tun
+
+A standalone host-owned mobile packet tunnel library for Xray and AmneziaWG. It does not depend on a particular app, service, or subscription format. Android supplies the original `VpnService` TUN descriptor; iOS supplies `NEPacketTunnelFlow`. The host owns routes, DNS, MTU, and VPN permissions.
+
+## Build and integrate
+
+- **Android (API 29+, arm64-v8a and x86_64):** use the [Android build instructions](android/README.md) to produce `dist/tunnly-tun-android.aar`. The [sample](examples/android/README.md) depends only on that AAR.
+- **Apple (iOS 15+, arm64 device, arm64/x86_64 simulator):** use the [iOS build instructions](examples/ios/README.md) to produce `dist/TunnlyTunApple.xcframework`. The sample extension consumes the same framework.
+- **Core checks:** `GOTOOLCHAIN=local go test -race ./...` with Go 1.27.4. The tests include real local Xray TCP/UDP packet round trips and an encrypted AmneziaWG round trip to a separate peer.
+
+The host prepares a native [Xray JSON](internal/xray/README.md) or [AmneziaWG quick config](internal/awg/README.md), applies the system interface settings, and starts the session. AWG supplies the settings as a plan; for Xray the host supplies them. A session owns one engine at a time. `running` means started, not reachable. Serialize host lifecycle calls and report network changes with increasing epochs. Stop before replacing the prepared profile; close original platform resources only after stopping. Apple host code must supply its underlay policy; the sample deliberately does not resolve gateway hostnames.
+
+On Xray, the public API includes a cancellable HTTPS probe of a single outbound and automatic selection for one balancer. Selection changes new connections on the same core and TUN. Network changes may restart the engine on the existing system TUN. AWG does not implement these Xray selection operations.
+
+## Distribution
+
+The library source is Apache-2.0. Dependencies, including MPL-2.0 Xray and MIT AmneziaWG, keep their original licenses. Each build produces a SHA-256 manifest and a dependency/license inventory alongside its distributable. See [Third-party notices](THIRD_PARTY_NOTICES.md). An SDK build does not replace signed-device and physical-network acceptance.

@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: Apache-2.0
+package mobile
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/krolbot/tunnly-tun/internal/awg"
+	"github.com/krolbot/tunnly-tun/internal/engine"
+	"github.com/krolbot/tunnly-tun/internal/xray"
+)
+
+type Profile struct {
+	plan  engine.NetworkPlan
+	start func(context.Context, engine.Port, engine.Underlay, int) (engine.Runtime, error)
+}
+
+func Prepare(kind, raw, assets string) (*Profile, error) {
+	if len(raw) == 0 || len(raw) > 8<<20 {
+		return nil, engine.ErrConfig
+	}
+	switch kind {
+	case "awg":
+		p, err := awg.Prepare(raw)
+		if err != nil {
+			return nil, err
+		}
+		return &Profile{p.Plan(), func(c context.Context, t engine.Port, l engine.Underlay, m int) (engine.Runtime, error) {
+			r, e := p.Start(c, t, l, m)
+			if r == nil {
+				return nil, e
+			}
+			return r, e
+		}}, nil
+	case "xray":
+		p, err := xray.Prepare(raw, assets)
+		if err != nil {
+			return nil, err
+		}
+		return &Profile{p.Plan(), func(c context.Context, t engine.Port, l engine.Underlay, m int) (engine.Runtime, error) {
+			r, e := p.Start(c, t, l, m)
+			if r == nil {
+				return nil, e
+			}
+			return r, e
+		}}, nil
+	default:
+		return nil, engine.ErrUnsupported
+	}
+}
+
+func (p *Profile) NetworkPlanJSON() string {
+	v := p.plan
+	for _, s := range []*[]string{&v.Addresses, &v.Routes, &v.DNS, &v.SearchDomains} {
+		if *s == nil {
+			*s = []string{}
+		}
+	}
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// Link is an immutable view of one physical network. Return newline-separated IPs from Resolve.
+type Link interface {
+	Protect(fd int) bool
+	Resolve(host string) string
+}
+
+type underlay struct {
+	ctx    context.Context
+	link   Link
+	failed func()
+}
+
+func (u underlay) Protect(fd int) error {
+	if u.ctx.Err() != nil {
+		return engine.ErrNoNetwork
+	}
+	if !u.link.Protect(fd) {
+		u.failed()
+		return engine.ErrUnderlay
+	}
+	if u.ctx.Err() != nil {
+		return engine.ErrNoNetwork
+	}
+	return nil
+}
+func (u underlay) Resolve(ctx context.Context, host string) ([]netip.Addr, error) {
+	if ctx.Err() != nil || u.ctx.Err() != nil {
+		return nil, engine.ErrNoNetwork
+	}
+	raw := u.link.Resolve(host)
+	if ctx.Err() != nil || u.ctx.Err() != nil {
+		return nil, engine.ErrNoNetwork
+	}
+	var ips []netip.Addr
+	for s := range strings.FieldsSeq(raw) {
+		if ip, e := netip.ParseAddr(s); e == nil && ip.Zone() == "" {
+			ips = append(ips, ip.Unmap())
+		}
+	}
+	if len(ips) == 0 {
+		u.failed()
+		return nil, engine.ErrUnderlay
+	}
+	return ips, nil
+}
+
+var owner struct {
+	sync.Mutex
+	active *Session
+}
+
+type attempt struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	runtime engine.Runtime
+}
+type sessionState struct {
+	Status     string `json:"status"`
+	Error      string `json:"error,omitempty"`
+	Epoch      int64  `json:"networkEpoch"`
+	Engine     int64  `json:"engineGeneration"`
+	Selected   string `json:"selectedOutbound,omitempty"`
+	AutoStatus string `json:"autoStatus,omitempty"`
+}
+type Session struct {
+	mu      sync.Mutex
+	profile *Profile
+	mtu     int
+	open    func() (engine.Port, error)
+	release func()
+	epoch   int64
+	link    Link
+	current *attempt
+	closing bool
+	signal  chan struct{}
+	changed chan struct{}
+	done    chan struct{}
+	state   sessionState
+	auto    *autoConfig
+	manual  bool
+}
+
+func Start(p *Profile, pipe *PacketPipe, link Link) (*Session, error) {
+	if pipe == nil {
+		return nil, engine.ErrConfig
+	}
+	return start(p, pipe.mtu, link, pipe.open, func() {}, pipe.claim)
+}
+
+func start(p *Profile, mtu int, link Link, open func() (engine.Port, error), release func(), claim func() bool) (*Session, error) {
+	if p == nil || link == nil || mtu < 576 || mtu > 65535 || (p.plan.MTU != 0 && p.plan.MTU != mtu) {
+		release()
+		return nil, engine.ErrConfig
+	}
+	s := &Session{profile: p, mtu: mtu, link: link, open: open, release: release, changed: make(chan struct{}), signal: make(chan struct{}, 1), done: make(chan struct{}), state: sessionState{Status: "starting"}}
+	owner.Lock()
+	if owner.active != nil || !claim() {
+		owner.Unlock()
+		release()
+		return nil, engine.ErrBusy
+	}
+	owner.active = s
+	owner.Unlock()
+	go s.run()
+	return s, nil
+}
+
+func (s *Session) State() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, _ := json.Marshal(s.state)
+	return string(b)
+}
+
+// UpdateNetwork invalidates the old route immediately; observe asynchronous recovery in State.
+func (s *Session) UpdateNetwork(epoch int64, link Link) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return engine.ErrStopped
+	}
+	if epoch < s.epoch {
+		return engine.ErrNoNetwork
+	}
+	if epoch == s.epoch {
+		return nil
+	}
+	s.epoch, s.link = epoch, link
+	s.invalidateLocked("recovering")
+	return nil
+}
+func (s *Session) Stop(timeoutMs int) error {
+	if timeoutMs <= 0 || timeoutMs > 120000 {
+		return engine.ErrConfig
+	}
+	s.mu.Lock()
+	if !s.closing {
+		s.closing = true
+		s.link = nil
+		s.invalidateLocked("stopping")
+	}
+	s.mu.Unlock()
+	timer := time.NewTimer(time.Duration(timeoutMs) * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-s.done:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.state.Status != "stopped" {
+			return engine.ErrUnconfirmed
+		}
+		return nil
+	case <-timer.C:
+		return engine.ErrUnconfirmed
+	}
+}
+func (s *Session) invalidateLocked(status string) {
+	if s.current != nil {
+		s.current.cancel()
+	}
+	s.state.Status = status
+	s.state.Error = ""
+	s.state.Epoch = s.epoch
+	s.state.Selected = ""
+	s.state.AutoStatus = ""
+	select {
+	case s.signal <- struct{}{}:
+	default:
+	}
+	s.notifyLocked()
+}
+func (s *Session) notifyLocked() { close(s.changed); s.changed = make(chan struct{}) }
+func (s *Session) publishLocked(status string, err error) {
+	s.state.Status = status
+	s.state.Error = code(err)
+	s.notifyLocked()
+}
+
+func (s *Session) run() {
+	defer close(s.done)
+	for {
+		s.mu.Lock()
+		if s.closing {
+			s.mu.Unlock()
+			s.release()
+			owner.Lock()
+			if owner.active == s {
+				owner.active = nil
+			}
+			owner.Unlock()
+			s.mu.Lock()
+			s.publishLocked("stopped", nil)
+			s.mu.Unlock()
+			return
+		}
+		select {
+		case <-s.signal:
+		default:
+		}
+		epoch, link := s.epoch, s.link
+		if link == nil {
+			s.publishLocked("offline", engine.ErrNoNetwork)
+			s.mu.Unlock()
+			<-s.signal
+			continue
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		a := &attempt{ctx: ctx, cancel: cancel}
+		s.current = a
+		s.state.Engine++
+		s.publishLocked("starting", nil)
+		s.mu.Unlock()
+		port, err := s.open()
+		if err == nil {
+			a.runtime, err = s.profile.start(ctx, port, underlay{ctx, link, func() {
+				s.mu.Lock()
+				if s.current == a && a.ctx.Err() == nil {
+					s.state.Error = code(engine.ErrUnderlay)
+					s.notifyLocked()
+				}
+				s.mu.Unlock()
+			}}, s.mtu)
+		}
+		s.mu.Lock()
+		live := !s.closing && s.epoch == epoch && ctx.Err() == nil
+		if live && err == nil && a.runtime != nil {
+			s.publishLocked("running", nil)
+			s.launchAutoLocked(a)
+		}
+		if live && err == nil && a.runtime == nil {
+			err = engine.ErrStart
+		}
+		s.mu.Unlock()
+		if live && err == nil {
+			<-ctx.Done()
+		}
+		cancel()
+		a.wg.Wait()
+		var cleanup error
+		if a.runtime != nil {
+			cleanup = a.runtime.Close()
+		}
+		if port != nil {
+			cleanup = errors.Join(cleanup, port.Close())
+		}
+		s.mu.Lock()
+		s.current = nil
+		if cleanup != nil || errors.Is(err, engine.ErrUnconfirmed) {
+			s.closing = true
+			s.publishLocked("failed", engine.ErrUnconfirmed)
+			s.mu.Unlock()
+			return
+		}
+		if s.closing || s.epoch != epoch {
+			s.mu.Unlock()
+			continue
+		}
+		s.publishLocked("failed", err)
+		s.mu.Unlock()
+		<-s.signal
+	}
+}
+
+func code(err error) string {
+	if err == nil {
+		return ""
+	}
+	for _, e := range []error{engine.ErrConfig, engine.ErrStart, engine.ErrUnsupported, engine.ErrUnderlay, engine.ErrBusy, engine.ErrStopped, engine.ErrUnconfirmed, engine.ErrNoNetwork, engine.ErrTimeout, engine.ErrCancelled, engine.ErrProbe, engine.ErrNoCandidate} {
+		if errors.Is(err, e) {
+			return e.Error()
+		}
+	}
+	return engine.ErrStart.Error()
+}

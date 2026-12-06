@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>Tunnly Tunnel Host</string>
+    <key>TUNNLY_APP_GROUP</key>
+    <string>$(APP_GROUP_IDENTIFIER)</string>
+    <key>TUNNLY_TUNNEL_EXTENSION_BUNDLE_IDENTIFIER</key>
+    <string>$(TUNNEL_EXTENSION_BUNDLE_IDENTIFIER)</string>
+</dict>
+</plist>

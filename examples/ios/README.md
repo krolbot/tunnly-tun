@@ -1,0 +1,56 @@
+# iOS host example
+
+This is a signed `NEPacketTunnelProvider` host. It imports a profile envelope from Files; no credential or test key is bundled in the project.
+
+## Build the prebuilt SDK
+
+On macOS, install Go 1.27.4, Python 3.11+, Xcode, and XcodeGen. From a clean checkout:
+
+```sh
+./scripts/build-apple.sh
+```
+
+The command builds `dist/TunnlyTunApple.xcframework`, including the Go core, and `dist/TunnlyTunApple.zip` with notices and hashes. The sample links only this prebuilt artifact. Copy it into the sample and generate the project:
+
+```sh
+rm -rf examples/ios/Frameworks/TunnlyTunApple.xcframework
+cp -R dist/TunnlyTunApple.xcframework examples/ios/Frameworks/
+cd examples/ios
+xcodegen generate
+open TunnlyTunHost.xcodeproj
+```
+
+Set a real development team, app-group identifier, host bundle ID, and matching extension bundle ID in `project.yml`. The Apple Network Extension entitlement must be enabled for that App ID.
+
+For an unsigned CI archive after the copy and generation steps above, run from `examples/ios`:
+
+```sh
+xcodebuild -project TunnlyTunHost.xcodeproj -scheme Host -configuration Release -sdk iphoneos -archivePath ../../dist/TunnlyTunHost.xcarchive archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+```
+
+## Network ownership and DNS
+
+`ProviderOwnedUnderlay` uses `NWPathMonitor` to create one immutable link generation for each usable physical path and sends every path change to `TunnelSession.updateNetwork`. The public packet interface remains `NEPacketTunnelFlow`; the sample never scans for or adopts a tunnel file descriptor.
+
+Network Extension has no public equivalent of Android's socket-protection API, nor a public resolver that binds arbitrary Go sockets to a selected `NWPath`. The sample therefore fails closed for names: its resolver returns no addresses, so all AmneziaWG peer endpoints and Xray remote gateways must be literal IPv4 or IPv6 addresses. The core accepts literal endpoints without calling the resolver. A hostname makes startup or the outbound dial fail instead of using VPN DNS or a system DNS fallback.
+
+## Import format
+
+Import a JSON file such as:
+
+```json
+{
+  "kind": "xray",
+  "raw": "{...}",
+  "interfacePlan": {
+    "addresses": ["198.18.0.1/30"],
+    "routes": ["0.0.0.0/0"],
+    "dns": ["192.0.2.53"],
+    "mtu": 1400
+  }
+}
+```
+
+`raw` is the native Xray JSON or AmneziaWG quick-config. For Xray supply `interfacePlan` and replace the example DNS address with a resolver reachable via your test outbound. For AWG omit `interfacePlan`; the core returns the settings from the quick config. The optional `assets` field names an extension-readable geodata directory. Keep imported credentials in Files or the shared App Group; do not add them to this repository.
+
+`PacketFlowAdapter` keeps exactly one outstanding `readPackets` request. On stop/restart it fences input by `PacketPipe.Generation`, drops a late prior callback before issuing the next read, and treats `writePackets == false` as a terminal packet-flow failure.

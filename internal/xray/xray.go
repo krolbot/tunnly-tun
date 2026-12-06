@@ -1,0 +1,639 @@
+// SPDX-License-Identifier: Apache-2.0
+package xray
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/krolbot/tunnly-tun/internal/engine"
+	"github.com/xtls/xray-core/common/buf"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/features/routing"
+	_ "github.com/xtls/xray-core/main/distro/all"
+	tun "github.com/xtls/xray-core/proxy/tun"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
+)
+
+// Profile is an Xray JSON profile prepared for a host-owned packet tunnel.
+type Profile struct {
+	raw       []byte
+	assets    string
+	inbound   inbound
+	balancers map[string][]string
+
+	mu      sync.Mutex
+	runtime *Runtime
+}
+
+type inbound struct {
+	tag       string
+	level     uint32
+	addresses []netip.Addr
+	sniffing  session.SniffingRequest
+}
+
+type rawProfile struct {
+	Inbounds []json.RawMessage `json:"inbounds"`
+}
+
+type rawInbound struct {
+	Protocol string          `json:"protocol"`
+	Tag      string          `json:"tag"`
+	Settings json.RawMessage `json:"settings"`
+	Sniffing *rawSniffing    `json:"sniffing"`
+}
+
+type rawTunSettings struct {
+	Gateway   []string `json:"gateway"`
+	UserLevel uint32   `json:"userLevel"`
+}
+
+type rawSniffing struct {
+	Enabled         bool     `json:"enabled"`
+	DestOverride    []string `json:"destOverride"`
+	DomainsExcluded []string `json:"domainsExcluded"`
+	IPsExcluded     []string `json:"ipsExcluded"`
+	MetadataOnly    bool     `json:"metadataOnly"`
+	RouteOnly       bool     `json:"routeOnly"`
+}
+
+// Prepare parses a native Xray profile and replaces its TUN inbound with the
+// host-owned packet adapter used by Start.
+func Prepare(raw, assets string) (*Profile, error) {
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &document); err != nil {
+		return nil, configError("invalid JSON")
+	}
+	if err := validateOutbounds(document); err != nil {
+		return nil, err
+	}
+	var profile rawProfile
+	if err := json.Unmarshal(document["inbounds"], &profile.Inbounds); err != nil {
+		return nil, configError("invalid inbounds")
+	}
+	if assets != "" {
+		info, err := os.Stat(assets)
+		if err != nil || !info.IsDir() {
+			return nil, configError("asset directory unavailable")
+		}
+		assets, err = filepath.Abs(assets)
+		if err != nil {
+			return nil, configError("asset directory unavailable")
+		}
+	}
+
+	var meta inbound
+	kept := make([]json.RawMessage, 0, len(profile.Inbounds))
+	for _, rawInboundJSON := range profile.Inbounds {
+		var item rawInbound
+		if json.Unmarshal(rawInboundJSON, &item) != nil {
+			return nil, configError("invalid inbound")
+		}
+		if !strings.EqualFold(item.Protocol, "tun") {
+			return nil, unsupported("additional inbound")
+		}
+		if meta.tag != "" {
+			return nil, configError("multiple TUN inbounds")
+		}
+		parsed, err := parseInbound(item)
+		if err != nil {
+			return nil, err
+		}
+		meta = parsed
+	}
+	if meta.tag == "" {
+		return nil, configError("TUN inbound missing")
+	}
+	encodedInbounds, err := json.Marshal(kept)
+	if err != nil {
+		return nil, configError("invalid JSON")
+	}
+	document["inbounds"] = encodedInbounds
+	for _, key := range []string{"api", "reverse", "metrics"} {
+		if len(document[key]) > 0 && string(document[key]) != "null" {
+			return nil, unsupported("server feature")
+		}
+	}
+	document["log"] = json.RawMessage(`{"loglevel":"none","access":"none","error":"none"}`)
+	var routingConfig struct {
+		Balancers []struct {
+			Tag      string
+			Selector []string
+		}
+		Rules []struct {
+			BalancerTag string
+			InboundTag  []string
+		}
+	}
+	if v := document["routing"]; len(v) > 0 && json.Unmarshal(v, &routingConfig) != nil {
+		return nil, configError("routing")
+	}
+	balancers := make(map[string][]string)
+	for _, rule := range routingConfig.Rules {
+		if rule.BalancerTag == "" || (len(rule.InboundTag) > 0 && !slices.Contains(rule.InboundTag, meta.tag)) {
+			continue
+		}
+		for _, b := range routingConfig.Balancers {
+			if b.Tag == rule.BalancerTag {
+				balancers[b.Tag] = b.Selector
+			}
+		}
+	}
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		return nil, configError("invalid JSON")
+	}
+	return &Profile{raw: encoded, assets: assets, inbound: meta, balancers: balancers}, nil
+}
+
+func validateOutbounds(document map[string]json.RawMessage) error {
+	var outbounds []struct {
+		Protocol       string          `json:"protocol"`
+		StreamSettings json.RawMessage `json:"streamSettings"`
+		SendThrough    string
+	}
+	if err := json.Unmarshal(document["outbounds"], &outbounds); err != nil || len(outbounds) == 0 {
+		return configError("outbound missing")
+	}
+	for _, outbound := range outbounds {
+		switch outbound.Protocol {
+		case "freedom", "blackhole", "dns", "vless", "vmess", "trojan", "shadowsocks", "socks", "http":
+		default:
+			return unsupported("outbound transport")
+		}
+		if outbound.SendThrough != "" {
+			return unsupported("source address override")
+		}
+		if len(outbound.StreamSettings) != 0 && string(outbound.StreamSettings) != "null" {
+			var stream struct {
+				Network string
+				Sockopt map[string]json.RawMessage
+			}
+			if json.Unmarshal(outbound.StreamSettings, &stream) != nil {
+				return configError("stream settings")
+			}
+			switch stream.Network {
+			case "", "tcp", "raw", "ws", "websocket", "grpc", "httpupgrade":
+			default:
+				return unsupported("outbound transport network")
+			}
+			for k := range stream.Sockopt {
+				switch strings.ToLower(k) {
+				case "interface", "mark", "customsockopt", "customsockopts":
+					return unsupported("socket path override")
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func parseInbound(item rawInbound) (inbound, error) {
+	if item.Tag == "" {
+		return inbound{}, configError("TUN inbound tag missing")
+	}
+	var settings rawTunSettings
+	if len(item.Settings) == 0 || json.Unmarshal(item.Settings, &settings) != nil {
+		return inbound{}, configError("invalid TUN settings")
+	}
+	if len(settings.Gateway) == 0 {
+		return inbound{}, configError("TUN gateway missing")
+	}
+	addresses := make([]netip.Addr, 0, len(settings.Gateway))
+	for _, value := range settings.Gateway {
+		address, err := netip.ParseAddr(value)
+		if err != nil || !address.IsValid() || address.Is4In6() {
+			return inbound{}, configError("invalid TUN gateway")
+		}
+		addresses = append(addresses, address)
+	}
+	result := inbound{tag: item.Tag, level: settings.UserLevel, addresses: addresses}
+	if item.Sniffing == nil {
+		return result, nil
+	}
+	if len(item.Sniffing.DomainsExcluded) != 0 || len(item.Sniffing.IPsExcluded) != 0 {
+		return inbound{}, unsupported("TUN sniffing exclusions")
+	}
+	for _, protocol := range item.Sniffing.DestOverride {
+		switch strings.ToLower(protocol) {
+		case "http":
+			result.sniffing.OverrideDestinationForProtocol = append(result.sniffing.OverrideDestinationForProtocol, "http")
+		case "tls", "https", "ssl":
+			result.sniffing.OverrideDestinationForProtocol = append(result.sniffing.OverrideDestinationForProtocol, "tls")
+		case "quic":
+			result.sniffing.OverrideDestinationForProtocol = append(result.sniffing.OverrideDestinationForProtocol, "quic")
+		case "fakedns", "fakedns+others":
+			result.sniffing.OverrideDestinationForProtocol = append(result.sniffing.OverrideDestinationForProtocol, "fakedns")
+		default:
+			return inbound{}, configError("unknown sniffing protocol")
+		}
+	}
+	result.sniffing.Enabled = item.Sniffing.Enabled
+	result.sniffing.MetadataOnly = item.Sniffing.MetadataOnly
+	result.sniffing.RouteOnly = item.Sniffing.RouteOnly
+	return result, nil
+}
+
+// Plan is empty because Xray has no host interface addresses or routes.
+func (p *Profile) Plan() engine.NetworkPlan { return engine.NetworkPlan{} }
+
+// Runtime is the one active instance for a prepared profile.
+type Runtime struct {
+	profile  *Profile
+	instance *core.Instance
+	stack    tun.Stack
+	port     engine.Port
+	underlay engine.Underlay
+	inbound  inbound
+	ctx      context.Context
+	cancel   context.CancelFunc
+
+	workers   sync.WaitGroup
+	handlerMu sync.Mutex
+	closed    atomic.Bool
+	once      sync.Once
+	err       error
+
+	assetWasSet bool
+	oldAsset    string
+}
+
+var (
+	owner          atomic.Pointer[Runtime]
+	controllerOnce sync.Once
+	controllerErr  error
+)
+
+func installController() error {
+	controllerOnce.Do(func() {
+		controllerErr = internet.RegisterDialerController(func(_ string, _ string, conn syscall.RawConn) error {
+			runtime := owner.Load()
+			if runtime == nil || runtime.closed.Load() {
+				return engine.ErrUnderlay
+			}
+			var protectErr error
+			if err := conn.Control(func(fd uintptr) { protectErr = runtime.underlay.Protect(int(fd)) }); err != nil {
+				return fmt.Errorf("%w: socket control", engine.ErrUnderlay)
+			}
+			if protectErr != nil {
+				return fmt.Errorf("%w: protect", engine.ErrUnderlay)
+			}
+			return nil
+		})
+		if controllerErr == nil {
+			internet.UseAlternativeSystemDialer(&underlayDialer{})
+		}
+	})
+	if controllerErr != nil {
+		return fmt.Errorf("%w: socket controller", engine.ErrUnderlay)
+	}
+	return nil
+}
+
+type underlayDialer struct{ internet.DefaultSystemDialer }
+
+func (d underlayDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.Destination, opts *internet.SocketConfig) (xnet.Conn, error) {
+	r := owner.Load()
+	if r == nil || r.closed.Load() || r.ctx.Err() != nil {
+		return nil, engine.ErrUnderlay
+	}
+	if !dest.Address.Family().IsDomain() {
+		return d.DefaultSystemDialer.Dial(ctx, src, dest, opts)
+	}
+	ips, err := r.underlay.Resolve(ctx, dest.Address.Domain())
+	if err != nil || len(ips) == 0 {
+		return nil, engine.ErrUnderlay
+	}
+	for _, ip := range ips {
+		if r.ctx.Err() != nil || ctx.Err() != nil {
+			return nil, engine.ErrUnderlay
+		}
+		dest.Address = xnet.IPAddress(ip.AsSlice())
+		c, e := d.DefaultSystemDialer.Dial(ctx, src, dest, opts)
+		if e == nil {
+			return c, nil
+		}
+		err = e
+	}
+	return nil, err
+}
+
+// Start creates Xray and attaches its public packet stack to the supplied port.
+func (p *Profile) Start(ctx context.Context, port engine.Port, underlay engine.Underlay, mtu int) (*Runtime, error) {
+	if port == nil || underlay == nil || mtu <= 0 || mtu > 65535 {
+		return nil, fmt.Errorf("%w: port, underlay, and MTU are required", engine.ErrStart)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, contextError(err)
+	}
+	if err := installController(); err != nil {
+		return nil, err
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.runtime != nil && !p.runtime.closed.Load() {
+		return nil, engine.ErrBusy
+	}
+	runtimeCtx, cancel := context.WithCancel(ctx)
+	runtime := &Runtime{profile: p, port: port, underlay: underlay, inbound: p.inbound, ctx: runtimeCtx, cancel: cancel}
+	if !owner.CompareAndSwap(nil, runtime) {
+		cancel()
+		current := owner.Load()
+		if current != nil && current.err != nil {
+			return current, current.err
+		}
+		return nil, engine.ErrBusy
+	}
+	if err := runtime.setAssets(p.assets); err != nil {
+		runtime.cancel()
+		owner.CompareAndSwap(runtime, nil)
+		return nil, err
+	}
+
+	instance, err := core.StartInstance("json", p.raw)
+	if err != nil {
+		runtime.cancel()
+		runtime.restoreAssets()
+		owner.CompareAndSwap(runtime, nil)
+		return nil, fmt.Errorf("%w: Xray configuration", engine.ErrStart)
+	}
+	runtime.instance = instance
+	stack, err := tun.NewStack(ctx, tun.StackOptions{
+		Tun:       &packetPort{port: port},
+		MTU:       uint32(mtu),
+		Addresses: p.inbound.addresses,
+		Remote:    true,
+	}, &packetHandler{runtime: runtime})
+	runtime.stack = stack
+	if err == nil {
+		err = stack.Start()
+	}
+	if err != nil {
+		runtime.cancel()
+		var closeStack error
+		if stack != nil {
+			closeStack = stack.Close()
+		}
+		cleanup := errors.Join(closeStack, instance.Close(), port.Close())
+		runtime.restoreAssets()
+		if cleanup != nil {
+			runtime.closed.Store(true)
+			runtime.err = fmt.Errorf("%w: startup cleanup", engine.ErrUnconfirmed)
+			p.runtime = runtime
+			return runtime, runtime.err
+		}
+		owner.CompareAndSwap(runtime, nil)
+		return nil, fmt.Errorf("%w: packet stack", engine.ErrStart)
+	}
+	runtime.stack = stack
+	p.runtime = runtime
+	return runtime, nil
+}
+
+func (r *Runtime) setAssets(path string) error {
+	if path == "" {
+		return nil
+	}
+	r.oldAsset, r.assetWasSet = os.LookupEnv("XRAY_LOCATION_ASSET")
+	if err := os.Setenv("XRAY_LOCATION_ASSET", path); err != nil {
+		return fmt.Errorf("%w: asset directory", engine.ErrStart)
+	}
+	return nil
+}
+
+func (r *Runtime) restoreAssets() {
+	if r.assetWasSet {
+		_ = os.Setenv("XRAY_LOCATION_ASSET", r.oldAsset)
+	} else if r.oldAsset != "" || r.profile.assets != "" {
+		_ = os.Unsetenv("XRAY_LOCATION_ASSET")
+	}
+}
+
+func (r *Runtime) Close() error {
+	r.once.Do(func() {
+		r.cancel()
+		r.closed.Store(true)
+		r.handlerMu.Lock()
+		r.handlerMu.Unlock()
+		var errs []error
+		if r.stack != nil {
+			errs = append(errs, r.stack.Close())
+		}
+		if r.instance != nil {
+			errs = append(errs, r.instance.Close())
+		}
+		errs = append(errs, r.port.Close())
+		r.workers.Wait()
+		r.restoreAssets()
+		if err := errors.Join(errs...); err != nil {
+			r.err = fmt.Errorf("%w: %v", engine.ErrUnconfirmed, err)
+			return
+		}
+		owner.CompareAndSwap(r, nil)
+		r.profile.mu.Lock()
+		if r.profile.runtime == r {
+			r.profile.runtime = nil
+		}
+		r.profile.mu.Unlock()
+	})
+	return r.err
+}
+
+// Candidates returns the stable candidate set selected by Xray for a balancer.
+func (r *Runtime) Candidates(balancer string) ([]string, error) {
+	if r.closed.Load() {
+		return nil, engine.ErrStopped
+	}
+	selector, ok := r.instance.GetFeature(outbound.ManagerType()).(outbound.HandlerSelector)
+	filters := r.profile.balancers[balancer]
+	if !ok || len(filters) == 0 {
+		return nil, engine.ErrNoCandidate
+	}
+	candidates := selector.Select(filters)
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("%w: balancer", engine.ErrNoCandidate)
+	}
+	candidates = slices.Clone(candidates)
+	slices.Sort(candidates)
+	return slices.Compact(candidates), nil
+}
+
+// Override pins a balancer to a verified outbound. An empty tag restores its profile strategy.
+func (r *Runtime) Override(balancer, tag string) error {
+	if r.closed.Load() {
+		return engine.ErrStopped
+	}
+	candidates, err := r.Candidates(balancer)
+	if err != nil {
+		return err
+	}
+	if tag != "" && !slices.Contains(candidates, tag) {
+		return fmt.Errorf("%w: outbound is not a candidate", engine.ErrNoCandidate)
+	}
+	router, ok := r.instance.GetFeature(routing.RouterType()).(routing.BalancerOverrider)
+	if !ok || router.SetOverrideTarget(balancer, tag) != nil {
+		return fmt.Errorf("%w: balancer", engine.ErrNoCandidate)
+	}
+	return nil
+}
+
+// Probe performs one HTTPS request through exactly the supplied outbound tag.
+func (r *Runtime) Probe(ctx context.Context, tag, rawURL string, status int) (time.Duration, error) {
+	if r.closed.Load() {
+		return 0, engine.ErrStopped
+	}
+	if err := r.hasOutbound(tag); err != nil {
+		return 0, err
+	}
+	target, err := url.Parse(rawURL)
+	if err != nil || target.Scheme != "https" || target.Host == "" || target.User != nil || target.Fragment != "" {
+		return 0, configError("probe URL")
+	}
+	if status < 100 || status > 599 {
+		return 0, configError("probe status")
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, contextError(err)
+	}
+	port := 443
+	if target.Port() != "" {
+		port, err = strconv.Atoi(target.Port())
+		if err != nil || port < 1 || port > 65535 {
+			return 0, configError("probe port")
+		}
+	}
+	host := target.Hostname()
+	destination := xnet.TCPDestination(xnet.ParseAddress(host), xnet.Port(port))
+
+	started := time.Now()
+	dialCtx := session.SetForcedOutboundTagToContext(ctx, tag)
+	connection, err := core.Dial(dialCtx, r.instance, destination)
+	if err != nil {
+		return 0, contextOrProbeError(ctx)
+	}
+	var closeOnce sync.Once
+	closeConn := func() { closeOnce.Do(func() { _ = connection.Close() }) }
+	stop := context.AfterFunc(ctx, closeConn)
+	defer stop()
+	defer closeConn()
+
+	tlsConnection := tls.Client(connection, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+	if err := tlsConnection.HandshakeContext(ctx); err != nil {
+		return 0, contextOrProbeError(ctx)
+	}
+	request := &http.Request{Method: http.MethodGet, URL: target, Host: target.Host, Close: true}
+	if err := request.Write(tlsConnection); err != nil {
+		return 0, contextOrProbeError(ctx)
+	}
+	response, err := http.ReadResponse(bufio.NewReader(tlsConnection), request)
+	if err != nil {
+		return 0, contextOrProbeError(ctx)
+	}
+	closeConn()
+	_ = response.Body.Close()
+	if ctx.Err() != nil {
+		return 0, contextOrProbeError(ctx)
+	}
+	if response.StatusCode != status || response.StatusCode/100 == 3 {
+		return 0, engine.ErrProbe
+	}
+	return time.Since(started), nil
+}
+
+func (r *Runtime) hasOutbound(tag string) error {
+	if tag == "" {
+		return fmt.Errorf("%w: outbound tag", engine.ErrNoCandidate)
+	}
+	manager, ok := r.instance.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	if !ok || manager.GetHandler(tag) == nil {
+		return fmt.Errorf("%w: outbound tag", engine.ErrNoCandidate)
+	}
+	return nil
+}
+
+type packetPort struct{ port engine.Port }
+
+func (*packetPort) Start() error          { return nil }
+func (p *packetPort) Close() error        { return p.port.Close() }
+func (*packetPort) Name() (string, error) { return "", engine.ErrUnsupported }
+func (*packetPort) Index() (int, error)   { return 0, engine.ErrUnsupported }
+func (p *packetPort) ReadPacket(buffer []byte) ([]byte, error) {
+	n, err := p.port.ReadPacket(buffer)
+	return buffer[:n], err
+}
+func (p *packetPort) WritePacket(header, payload []byte) error {
+	packet := append(append(make([]byte, 0, len(header)+len(payload)), header...), payload...)
+	return p.port.WritePacket(packet)
+}
+
+type packetHandler struct{ runtime *Runtime }
+
+func (h *packetHandler) HandleConnection(connection xnet.Conn, destination xnet.Destination) {
+	h.runtime.handlerMu.Lock()
+	if h.runtime.closed.Load() {
+		h.runtime.handlerMu.Unlock()
+		_ = connection.Close()
+		return
+	}
+	h.runtime.workers.Add(1)
+	h.runtime.handlerMu.Unlock()
+	defer h.runtime.workers.Done()
+	defer connection.Close()
+
+	ctx := session.ContextWithInbound(h.runtime.ctx, &session.Inbound{
+		Name:          "tun",
+		Tag:           h.runtime.inbound.tag,
+		CanSpliceCopy: 3,
+		Source:        xnet.DestinationFromAddr(connection.RemoteAddr()),
+		User:          &protocol.MemoryUser{Level: h.runtime.inbound.level},
+	})
+	ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: h.runtime.inbound.sniffing})
+	ctx = session.SubContextFromMuxInbound(ctx)
+	link := &transport.Link{Reader: buf.NewReader(connection), Writer: buf.NewWriter(connection)}
+	_ = h.runtime.instance.GetFeature(routing.DispatcherType()).(routing.Dispatcher).DispatchLink(ctx, destination, link)
+}
+
+func configError(detail string) error { return fmt.Errorf("%w: %s", engine.ErrConfig, detail) }
+func unsupported(detail string) error { return fmt.Errorf("%w: %s", engine.ErrUnsupported, detail) }
+
+func contextError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return engine.ErrTimeout
+	}
+	return engine.ErrCancelled
+}
+
+func contextOrProbeError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return contextError(err)
+	}
+	return engine.ErrProbe
+}
+
+var _ engine.Runtime = (*Runtime)(nil)
+var _ tun.Tun = (*packetPort)(nil)
+var _ tun.ConnectionHandler = (*packetHandler)(nil)
+var _ io.Closer = (*Runtime)(nil)

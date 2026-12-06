@@ -1,0 +1,261 @@
+package io.tunnly.tun.example
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.InetAddresses
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import io.tunnly.tun.AndroidLink
+import io.tunnly.tun.ProfileKind
+import io.tunnly.tun.TunnlyTun
+import io.tunnly.tun.TunnelSession
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Minimal host: the system TUN remains owned by this VpnService. */
+class ExampleVpnService : VpnService() {
+    private val worker: ExecutorService = Executors.newSingleThreadExecutor()
+    private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
+    private var nativeSession: TunnelSession? = null
+    private var tun: ParcelFileDescriptor? = null
+    private var physicalNetwork: Network? = null
+    private var epoch = 0L
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = enqueue { useNetwork(network, force = false) }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
+            enqueue { useNetwork(network, force = true) }
+
+        override fun onLost(network: Network) = enqueue {
+            if (network == physicalNetwork) {
+                physicalNetwork = null
+                nativeSession?.let { TunnlyTun.updateNetwork(it, ++epoch, null) }
+                setUnderlyingNetworks(null)
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        connectivity.registerNetworkCallback(
+            NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build(),
+            networkCallback,
+        )
+        physicalNetwork = currentPhysicalNetwork()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_CONNECT -> {
+                startForeground(NOTIFICATION_ID, notification())
+                val request = ConnectRequest.from(intent) ?: run {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                enqueue { start(request) }
+            }
+            ACTION_STOP -> enqueue {
+                closeSession()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf(startId)
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onRevoke() {
+        enqueue {
+            closeSession()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    override fun onDestroy() {
+        try {
+            worker.submit { closeSession() }.get(STOP_TIMEOUT_MS + 1_000, TimeUnit.MILLISECONDS)
+        } finally {
+            runCatching { connectivity.unregisterNetworkCallback(networkCallback) }
+            worker.shutdownNow()
+            super.onDestroy()
+        }
+    }
+
+    private fun start(request: ConnectRequest) {
+        closeSession()
+        try {
+            val profile = TunnlyTun.prepare(request.kind, request.rawProfile, request.assets)
+            val plan = VpnPlan.parse(request.interfacePlanJson ?: profile.networkPlanJSON())
+            val descriptor = establish(plan)
+            tun = descriptor
+            val network = physicalNetwork ?: error("No physical network")
+            nativeSession = TunnlyTun.start(profile, descriptor, plan.mtu, AndroidLink(this, network))
+            setUnderlyingNetworks(arrayOf(network))
+        } catch (_: Exception) {
+            closeSession()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    private fun useNetwork(network: Network, force: Boolean) {
+        if (!isPhysical(network) || (!force && network == physicalNetwork)) return
+        physicalNetwork = network
+        nativeSession?.let { TunnlyTun.updateNetwork(it, ++epoch, AndroidLink(this, network)) }
+        setUnderlyingNetworks(arrayOf(network))
+    }
+
+    private fun closeSession() {
+        nativeSession?.let { session -> runCatching { session.stop(STOP_TIMEOUT_MS) } }
+        nativeSession = null
+        tun?.close()
+        tun = null
+        setUnderlyingNetworks(null)
+    }
+
+    private fun establish(plan: VpnPlan): ParcelFileDescriptor {
+        val builder = Builder().setSession("Tunnly tunnel").setMtu(plan.mtu).setBlocking(false)
+        plan.addresses.forEach { builder.addAddress(it.address, it.prefixLength) }
+        plan.routes.forEach { builder.addRoute(it.address, it.prefixLength) }
+        plan.dnsServers.forEach(builder::addDnsServer)
+        plan.searchDomains.forEach(builder::addSearchDomain)
+        return checkNotNull(builder.establish()) { "VpnService.Builder rejected the interface" }
+    }
+
+    private fun currentPhysicalNetwork(): Network? = connectivity.activeNetwork?.takeIf(::isPhysical)
+
+    private fun isPhysical(network: Network): Boolean = connectivity.getNetworkCapabilities(network)
+        ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true
+
+    private fun enqueue(block: () -> Unit) {
+        runCatching { worker.execute(block) }
+    }
+
+    private fun notification(): Notification {
+        val manager = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Tunnly tunnel", NotificationManager.IMPORTANCE_LOW),
+            )
+        }
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_warning)
+            .setContentTitle("Tunnly tunnel is active")
+            .build()
+    }
+
+    private data class ConnectRequest(
+        val kind: ProfileKind,
+        val rawProfile: String,
+        val assets: String,
+        val interfacePlanJson: String?,
+    ) {
+        companion object {
+            fun from(intent: Intent): ConnectRequest? = runCatching {
+                ConnectRequest(
+                    kind = ProfileKind.valueOf(requireNotNull(intent.getStringExtra(EXTRA_KIND))),
+                    rawProfile = requireNotNull(intent.getStringExtra(EXTRA_PROFILE)),
+                    assets = intent.getStringExtra(EXTRA_ASSETS).orEmpty(),
+                    interfacePlanJson = intent.getStringExtra(EXTRA_INTERFACE_PLAN),
+                )
+            }.getOrNull()
+        }
+    }
+
+    private data class Cidr(val address: String, val prefixLength: Int) {
+        companion object {
+            fun parse(value: String): Cidr {
+                val parts = value.split('/', limit = 2)
+                require(parts.size == 2 && parts[0].isNotBlank()) { "CIDR is required" }
+                val address = InetAddresses.parseNumericAddress(parts[0])
+                val prefixLength = parts[1].toIntOrNull() ?: error("CIDR prefix is invalid")
+                require(prefixLength in 0..(address.address.size * 8)) { "CIDR prefix is invalid" }
+                return Cidr(parts[0], prefixLength)
+            }
+        }
+    }
+
+    private data class VpnPlan(
+        val addresses: List<Cidr>,
+        val routes: List<Cidr>,
+        val dnsServers: List<String>,
+        val searchDomains: List<String>,
+        val mtu: Int,
+    ) {
+        companion object {
+            fun parse(raw: String): VpnPlan {
+                val json = JSONObject(raw)
+                val mtu = json.optInt("mtu", 0)
+                require(mtu in 1..65_535) { "A positive MTU is required" }
+                return VpnPlan(
+                    addresses = json.strings("addresses").map(Cidr::parse).also {
+                        require(it.isNotEmpty()) { "At least one interface address is required" }
+                    },
+                    routes = json.strings("routes").map(Cidr::parse).also {
+                        require(it.isNotEmpty()) { "At least one route is required" }
+                    },
+                    dnsServers = json.strings("dns").also { servers ->
+                        servers.forEach { InetAddresses.parseNumericAddress(it) }
+                    },
+                    searchDomains = json.strings("searchDomains"),
+                    mtu = mtu,
+                )
+            }
+
+            private fun JSONObject.strings(name: String): List<String> {
+                val values: JSONArray = optJSONArray(name) ?: JSONArray()
+                return List(values.length()) { index -> values.getString(index) }
+            }
+        }
+    }
+
+    companion object {
+        private const val ACTION_CONNECT = "io.tunnly.tun.example.CONNECT"
+        private const val ACTION_STOP = "io.tunnly.tun.example.STOP"
+        private const val CHANNEL_ID = "tunnly-tunnel"
+        private const val NOTIFICATION_ID = 1
+        private const val STOP_TIMEOUT_MS = 5_000L
+        private const val EXTRA_KIND = "kind"
+        private const val EXTRA_PROFILE = "profile"
+        private const val EXTRA_ASSETS = "assets"
+        private const val EXTRA_INTERFACE_PLAN = "interfacePlan"
+
+        fun connect(
+            context: Context,
+            kind: ProfileKind,
+            rawProfile: String,
+            assets: String = "",
+            interfacePlanJson: String? = null,
+        ) {
+            val intent = Intent(context, ExampleVpnService::class.java).apply {
+                action = ACTION_CONNECT
+                putExtra(EXTRA_KIND, kind.name)
+                putExtra(EXTRA_PROFILE, rawProfile)
+                putExtra(EXTRA_ASSETS, assets)
+                putExtra(EXTRA_INTERFACE_PLAN, interfacePlanJson)
+            }
+            context.startForegroundService(intent)
+        }
+
+        fun disconnect(context: Context) {
+            context.startService(Intent(context, ExampleVpnService::class.java).setAction(ACTION_STOP))
+        }
+    }
+}

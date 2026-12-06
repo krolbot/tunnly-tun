@@ -1,0 +1,33 @@
+name: Apple SDK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@7b8cf10d4e4a01d4992d18a89f4d7dc5a3e6d6f4 # v4
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: scripts/build-apple.sh
+      - run: |
+          brew install xcodegen
+          cp -R dist/TunnlyTunApple.xcframework examples/ios/Frameworks/
+          cd examples/ios
+          xcodegen generate
+          xcodebuild -project TunnlyTunHost.xcodeproj -scheme Host -configuration Release -sdk iphoneos -archivePath ../../dist/TunnlyTunHost.xcarchive archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: apple-sdk-${{ github.sha }}
+          path: |
+            dist/TunnlyTunApple.zip
+            dist/TunnlyTunApple.zip.sha256
+          if-no-files-found: error
