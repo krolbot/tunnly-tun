@@ -230,12 +230,20 @@ func validateOutbounds(document map[string]json.RawMessage) error {
 			if len(stream.FinalMask) != 0 && string(stream.FinalMask) != "null" {
 				return unsupported("transport masks require a separate underlay audit")
 			}
-			for k := range stream.Sockopt {
+			for k, value := range stream.Sockopt {
 				switch strings.ToLower(k) {
 				case "interface", "mark", "customsockopt", "customsockopts":
 					return unsupported("socket path override")
 				case "addressportstrategy":
 					return unsupported("SRV/TXT lookup uses system DNS")
+				case "domainstrategy":
+					var strategy string
+					if json.Unmarshal(value, &strategy) != nil {
+						return configError("socket domain strategy")
+					}
+					if outbound.Protocol != "freedom" && strategy != "" && !strings.EqualFold(strategy, "AsIs") {
+						return unsupported("proxy gateway DNS must use the host underlay")
+					}
 				}
 			}
 		}

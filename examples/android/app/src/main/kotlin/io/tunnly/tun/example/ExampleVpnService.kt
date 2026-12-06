@@ -38,16 +38,15 @@ class ExampleVpnService : VpnService() {
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
             enqueue {
-                if (availableNetworks.put(network, linkProperties) == linkProperties) return@enqueue
-                if (physicalNetwork == null || network == physicalNetwork || network == currentPhysicalNetwork()) {
-                    useNetwork(network)
-                }
+                val changed = availableNetworks.put(network, linkProperties) != linkProperties
+                val next = selectNetwork()
+                if (next != physicalNetwork || (next == network && changed)) useNetwork(next)
             }
 
         override fun onLost(network: Network) = enqueue {
             availableNetworks.remove(network)
             if (network == physicalNetwork) {
-                useNetwork(currentPhysicalNetwork()?.takeIf { it != network } ?: availableNetworks.keys.firstOrNull())
+                useNetwork(selectNetwork(excluding = network))
             }
         }
     }
@@ -106,8 +105,7 @@ class ExampleVpnService : VpnService() {
         try {
             val profile = TunnlyTun.prepare(request.kind, request.rawProfile, request.assets)
             val plan = request.interfacePlanJson?.let(VpnPlan::parse) ?: VpnPlan.from(profile.networkPlan)
-            val network = currentPhysicalNetwork() ?: physicalNetwork?.takeIf(::isPhysical)
-                ?: availableNetworks.keys.firstOrNull(::isPhysical) ?: error("No physical network")
+            val network = selectNetwork() ?: error("No physical network")
             physicalNetwork = network
             val descriptor = establish(plan)
             tun = descriptor
@@ -143,7 +141,11 @@ class ExampleVpnService : VpnService() {
         return checkNotNull(builder.establish()) { "VpnService.Builder rejected the interface" }
     }
 
-    private fun currentPhysicalNetwork(): Network? = connectivity.activeNetwork?.takeIf(::isPhysical)
+    private fun selectNetwork(excluding: Network? = null): Network? {
+        fun usable(network: Network) = network != excluding && isPhysical(network)
+        return connectivity.activeNetwork?.takeIf(::usable) ?: physicalNetwork?.takeIf(::usable)
+            ?: availableNetworks.keys.firstOrNull(::usable)
+    }
 
     private fun isPhysical(network: Network): Boolean = connectivity.getNetworkCapabilities(network)
         ?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&

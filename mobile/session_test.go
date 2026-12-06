@@ -41,6 +41,56 @@ type testRuntime struct{ stops *atomic.Int32 }
 
 func (r testRuntime) Close() error { r.stops.Add(1); return nil }
 
+type resolverLink struct {
+	testLink
+	resolve func(string) string
+}
+
+func (l resolverLink) Resolve(host string) string { return l.resolve(host) }
+
+func TestNetworkEpochDiscardsLateGatewayDNS(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var stops atomic.Int32
+		var addresses []string
+		const gateway = "gateway.test"
+		p := &Profile{start: func(ctx context.Context, _ engine.Port, link engine.Underlay, _ int) (engine.Runtime, error) {
+			ips, err := link.Resolve(ctx, gateway)
+			if err != nil {
+				return nil, err
+			}
+			addresses = append(addresses, ips[0].String())
+			return testRuntime{&stops}, nil
+		}}
+		finishOld := make(chan struct{})
+		first := resolverLink{resolve: func(string) string { <-finishOld; return "192.0.2.1" }}
+		pipe, _ := NewPacketPipe(1500)
+		defer pipe.Close()
+		s, err := Start(p, pipe, first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Stop(1000)
+		defer closeIfOpen(finishOld)
+		synctest.Wait()
+		for i := 0; i < 2; i++ {
+			if err := s.UpdateNetwork(1, resolverLink{resolve: func(host string) string {
+				if host != gateway {
+					return ""
+				}
+				return "192.0.2.2"
+			}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		close(finishOld)
+		waitState(t, s, "running")
+		synctest.Wait()
+		if len(addresses) != 1 || addresses[0] != "192.0.2.2" || stops.Load() != 0 {
+			t.Fatalf("old or repeated DNS result used: addresses=%v stops=%d", addresses, stops.Load())
+		}
+	})
+}
+
 func TestSessionReplacesOnlyAfterCleanup(t *testing.T) {
 	var stops atomic.Int32
 	p := &Profile{start: func(context.Context, engine.Port, engine.Underlay, int) (engine.Runtime, error) {

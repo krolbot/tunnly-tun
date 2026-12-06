@@ -23,6 +23,7 @@ func TestPrepareRejectsPathsOutsideSessionControl(t *testing.T) {
 		{"local DoQ", `["192.0.2.53"]`, `["quic+local://192.0.2.53"]`},
 		{"gRPC", `"tag":"packet-a"`, `"tag":"packet-a","streamSettings":{"network":"grpc"}`},
 		{"socket SRV", `"tag":"packet-a"`, `"tag":"packet-a","streamSettings":{"sockopt":{"addressPortStrategy":"SrvPortOnly"}}`},
+		{"proxy socket DNS", `"protocol":"freedom","tag":"packet-a"`, `"protocol":"vless","tag":"packet-a","streamSettings":{"sockopt":{"DomainStrategy":"UseIP"}}`},
 		{"freedom fallback", `"tag":"packet-a"`, `"tag":"packet-a","settings":{"finalRules":[{"action":"block","ip":["127.0.0.1"]}]}`},
 		{"mask", `"tag":"packet-a"`, `"tag":"packet-a","streamSettings":{"FinalMask":{}}`},
 		{"global config", `"dns":`, `"Env":{},"dns":`},
