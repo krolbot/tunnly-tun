@@ -4,6 +4,7 @@ export GOTOOLCHAIN=local
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 native_aar="$root/android/library/build/gomobile/tunnly-tun-native.aar"
+aar="$root/dist/tunnly-tun-android.aar"
 
 mkdir -p "$(dirname -- "$native_aar")" "$root/dist"
 (
@@ -14,12 +15,21 @@ mkdir -p "$(dirname -- "$native_aar")" "$root/dist"
     export PATH="$tools:$PATH"
     go tool gomobile bind \
         -target=android/arm64,android/amd64 \
-        -androidapi=29 \
+        -androidapi=31 \
         -javapkg io.tunnly.tun.nativebridge \
         -o "$native_aar" \
         ./mobile
 )
 gradle -p "$root/android" :library:bundleReleaseAar
-cp "$root/android/library/build/outputs/aar/library-release.aar" "$root/dist/tunnly-tun-android.aar"
-gradle -p "$root/examples/android" :app:assembleDebug
+cp "$root/android/library/build/outputs/aar/library-release.aar" "$aar"
 python3 "$root/scripts/package-sdk.py" android
+
+# Build a consumer that has neither the Go sources nor the library project.
+consumer=$(mktemp -d)
+trap 'rm -rf -- "$consumer"' EXIT
+git -C "$root" archive HEAD examples/android | tar -xf - -C "$consumer"
+mkdir "$consumer/dist"
+cp "$aar" "$consumer/dist/"
+gradle -p "$consumer/examples/android" :app:assembleDebug
+apk=examples/android/app/build/outputs/apk/debug/app-debug.apk
+install -D "$consumer/$apk" "$root/$apk"

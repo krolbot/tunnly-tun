@@ -4,7 +4,7 @@ A standalone host-owned mobile packet tunnel library for Xray and AmneziaWG. It 
 
 ## Build and integrate
 
-- **Android (API 29+, arm64-v8a and x86_64):** use the [Android build instructions](android/README.md) to produce `dist/tunnly-tun-android.aar`. The [sample](examples/android/README.md) depends only on that AAR.
+- **Android 12+ (API 31+, arm64-v8a and x86_64):** use the [Android build instructions](android/README.md) to produce `dist/tunnly-tun-android.aar`. The [sample](examples/android/README.md) depends only on that AAR.
 - **Apple (iOS 15+, arm64 device, arm64/x86_64 simulator):** use the [iOS build instructions](examples/ios/README.md) to produce `dist/TunnlyTunApple.xcframework`. The sample extension consumes the same framework.
 - **Core checks:** `GOTOOLCHAIN=local go test -race ./...` with Go 1.27.4. The tests include real local Xray TCP/UDP packet round trips and an encrypted AmneziaWG round trip to a separate peer.
 

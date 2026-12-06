@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import xml.etree.ElementTree as ET
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +41,9 @@ def digest(path):
 
 def verify_android(artifact):
     with zipfile.ZipFile(artifact) as aar:
+        sdk = ET.fromstring(aar.read("AndroidManifest.xml")).find("uses-sdk")
+        if sdk is None or sdk.get("{http://schemas.android.com/apk/res/android}minSdkVersion") != "31":
+            raise ValueError("Android SDK must declare minSdkVersion 31")
         native = {n for n in aar.namelist() if n.startswith("jni/") and n.endswith(".so")}
         if native != {f"jni/{abi}/libgojni.so" for abi in ("arm64-v8a", "x86_64")}:
             raise ValueError(f"Unexpected native entries: {native}")
