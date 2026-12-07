@@ -12,6 +12,8 @@ The host prepares a native [Xray JSON](internal/xray/README.md) or [AmneziaWG qu
 
 On Xray, the public API includes a cancellable HTTPS probe of a single outbound and automatic selection for one balancer. Selection changes new connections on the same core and TUN. Network changes may restart the engine on the existing system TUN. AWG does not implement these Xray selection operations.
 
+After a gateway or engine startup failure, the session makes up to three retries on the same physical network, with delays of 0.5, 1, and 2 seconds. A network change or stop interrupts the delay. Invalid profiles, broken packet ports, and unconfirmed cleanup are not retried automatically.
+
 Kotlin reports SDK failures as `TunnelException` with a `TunnelErrorCode`; Swift throws `TunnelCoreError`. Use the typed value rather than parsing error text. `CONFIG_INVALID` and `UNSUPPORTED` mean the request must change, `NETWORK_UNAVAILABLE` means there is no usable current engine for the operation, and `UNDERLAY_FAILED` means the host denied socket use or failed to resolve the gateway. A probe can report `CANCELLED`, `TIMEOUT`, `PROBE_FAILED` or `NO_AVAILABLE_CANDIDATE`. `STOP_UNCONFIRMED` is not a successful stop: do not start a replacement until cleanup is confirmed. `BRIDGE_FAILURE` indicates an unexpected SDK binding failure.
 
 ## Distribution

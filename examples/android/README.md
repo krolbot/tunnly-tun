@@ -6,6 +6,8 @@ The [iOS sample README](../ios/README.md#import-format) describes the shared pro
 
 If Disconnect reports `STOP_UNCONFIRMED`, the sample keeps the current session instead of closing its TUN or replacing it. Retry Disconnect to check whether cleanup has completed.
 
+If you connect before a physical network is available, the sample waits offline on the same TUN. It prefers networks Android has validated, but can still use an unvalidated network when there is no validated option.
+
 To exercise the Kotlin SDK's probe and automatic selection on a running Xray session, add this optional top-level field to the envelope. Use your own HTTPS control URL and the exact names from the Xray profile:
 
 ```json

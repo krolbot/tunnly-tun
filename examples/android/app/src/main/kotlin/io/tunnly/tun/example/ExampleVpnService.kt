@@ -40,6 +40,12 @@ class ExampleVpnService : VpnService() {
     private var epoch = 0L
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = enqueue {
+            if (network != physicalNetwork && network !in availableNetworks) return@enqueue
+            val next = selectNetwork()
+            if (next != physicalNetwork) useNetwork(next)
+        }
+
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
             enqueue {
                 val changed = availableNetworks.put(network, linkProperties) != linkProperties
@@ -114,16 +120,11 @@ class ExampleVpnService : VpnService() {
             } else {
                 VpnPlan.parse(requireNotNull(request.interfacePlanJson))
             }
-            val network = selectNetwork() ?: run {
-                intent.report("NETWORK_UNAVAILABLE")
-                finishService(startId)
-                return
-            }
+            val network = selectNetwork()
             physicalNetwork = network
-            val descriptor = establish(plan)
+            val descriptor = establish(plan, network)
             tun = descriptor
-            nativeSession = TunnlyTun.start(profile, descriptor, plan.mtu, AndroidLink(this, network))
-            setUnderlyingNetworks(arrayOf(network))
+            nativeSession = TunnlyTun.start(profile, descriptor, plan.mtu, network?.let { AndroidLink(this, it) })
         } catch (error: Exception) {
             if (tryCloseSession { intent.report(it) }) {
                 intent.report((error as? TunnelException)?.code?.name ?: "Could not apply VPN settings.")
@@ -228,8 +229,9 @@ class ExampleVpnService : VpnService() {
         }
     }
 
-    private fun establish(plan: VpnPlan): ParcelFileDescriptor {
+    private fun establish(plan: VpnPlan, network: Network?): ParcelFileDescriptor {
         val builder = Builder().setSession("Tunnly tunnel").setMtu(plan.mtu).setBlocking(false)
+        builder.setUnderlyingNetworks(network?.let { arrayOf(it) } ?: emptyArray())
         plan.addresses.forEach { builder.addAddress(it.address, it.prefixLength) }
         plan.routes.forEach { builder.addRoute(it.address, it.prefixLength) }
         plan.dnsServers.forEach(builder::addDnsServer)
@@ -238,14 +240,18 @@ class ExampleVpnService : VpnService() {
     }
 
     private fun selectNetwork(excluding: Network? = null): Network? {
-        fun usable(network: Network) = network != excluding && isPhysical(network)
-        return connectivity.activeNetwork?.takeIf(::usable) ?: physicalNetwork?.takeIf(::usable)
-            ?: availableNetworks.keys.firstOrNull(::usable)
+        var fallback: Network? = null
+        val candidates = sequenceOf(connectivity.activeNetwork, physicalNetwork).filterNotNull() + availableNetworks.keys.asSequence()
+        for (network in candidates.distinct()) {
+            if (network == excluding) continue
+            val capabilities = connectivity.getNetworkCapabilities(network) ?: continue
+            if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return network
+            if (fallback == null) fallback = network
+        }
+        return fallback
     }
-
-    private fun isPhysical(network: Network): Boolean = connectivity.getNetworkCapabilities(network)
-        ?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
-            it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) } == true
 
     private fun enqueue(block: () -> Unit) {
         runCatching { worker.execute(block) }

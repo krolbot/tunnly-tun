@@ -161,6 +161,7 @@ type Session struct {
 	manual  bool
 }
 
+// Start accepts a nil link to wait offline for the first physical network.
 func Start(p *Profile, pipe *PacketPipe, link Link) (*Session, error) {
 	if pipe == nil {
 		return nil, engine.ErrConfig
@@ -169,11 +170,14 @@ func Start(p *Profile, pipe *PacketPipe, link Link) (*Session, error) {
 }
 
 func start(p *Profile, mtu int, link Link, open func() (engine.Port, error), release func(), claim func() bool) (*Session, error) {
-	if p == nil || link == nil || mtu < 576 || mtu > 65535 || (p.plan.MTU != 0 && p.plan.MTU != mtu) {
+	if p == nil || mtu < 576 || mtu > 65535 || (p.plan.MTU != 0 && p.plan.MTU != mtu) {
 		release()
 		return nil, engine.ErrConfig
 	}
 	s := &Session{profile: p, mtu: mtu, link: link, open: open, release: release, changed: make(chan struct{}), signal: make(chan struct{}, 1), done: make(chan struct{}), state: sessionState{Status: starting}}
+	if link == nil {
+		s.state.Status, s.state.Error = offline, code(engine.ErrNoNetwork)
+	}
 	owner.Lock()
 	if owner.active || !claim() {
 		owner.Unlock()
@@ -274,6 +278,9 @@ func (s *Session) run() {
 		}
 		close(s.done)
 	}()
+	const maxStartRetries = 3
+	var retryEpoch int64
+	retries := 0
 	for {
 		s.mu.Lock()
 		if s.closing {
@@ -286,6 +293,9 @@ func (s *Session) run() {
 		default:
 		}
 		epoch, link := s.epoch, s.link
+		if epoch != retryEpoch {
+			retryEpoch, retries = epoch, 0
+		}
 		if link == nil {
 			s.publishLocked(offline, engine.ErrNoNetwork)
 			s.mu.Unlock()
@@ -354,6 +364,19 @@ func (s *Session) run() {
 		}
 		if s.closing || s.epoch != epoch {
 			s.mu.Unlock()
+			continue
+		}
+		if port != nil && retries < maxStartRetries && (errors.Is(err, engine.ErrUnderlay) || errors.Is(err, engine.ErrStart)) {
+			delay := (500 * time.Millisecond) << retries
+			retries++
+			s.publishLocked(recovering, err)
+			s.mu.Unlock()
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-s.signal:
+			}
+			timer.Stop()
 			continue
 		}
 		s.publishLocked(failed, err)

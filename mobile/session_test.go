@@ -91,6 +91,37 @@ func TestNetworkEpochDiscardsLateGatewayDNS(t *testing.T) {
 	})
 }
 
+func TestOfflineStartRetriesOnSameNetwork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var attempts, stops atomic.Int32
+		p := &Profile{start: func(context.Context, engine.Port, engine.Underlay, int) (engine.Runtime, error) {
+			if attempts.Add(1) == 1 {
+				return nil, engine.ErrUnderlay
+			}
+			return testRuntime{&stops}, nil
+		}}
+		pipe, _ := NewPacketPipe(1500)
+		defer pipe.Close()
+		s, err := Start(p, pipe, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Stop(1000)
+		waitState(t, s, "offline")
+		if pipe.Generation() != 0 {
+			t.Fatal("offline session opened a packet port")
+		}
+		if err := s.UpdateNetwork(1, testLink{}); err != nil {
+			t.Fatal(err)
+		}
+		waitState(t, s, "recovering")
+		waitState(t, s, "running")
+		if attempts.Load() != 2 || pipe.Generation() != 2 {
+			t.Fatalf("expected retry on the existing pipe: %s", s.State())
+		}
+	})
+}
+
 func TestSessionReplacesOnlyAfterCleanup(t *testing.T) {
 	var stops atomic.Int32
 	p := &Profile{start: func(context.Context, engine.Port, engine.Underlay, int) (engine.Runtime, error) {

@@ -32,6 +32,8 @@ xcodebuild -project TunnlyTunHost.xcodeproj -scheme Host -configuration Release 
 
 `ProviderOwnedUnderlay` uses `NWPathMonitor` to create one link generation per usable path. It rejects answers from a retired generation and ignores identical path snapshots. The public packet interface is `NEPacketTunnelFlow`; the sample never scans for or adopts a tunnel file descriptor.
 
+During startup, the provider waits for a usable physical path within the existing 15-second deadline rather than rejecting the first offline snapshot.
+
 The provider uses ordinary sockets in the Network Extension process for tunnel transport. For a first-hop gateway hostname, the sample calls `DNSServiceGetAddrInfo` scoped to the interface index of a single identifiable Wi-Fi, Ethernet, or cellular path. It asks for the IP families the path supports and waits up to two seconds. Use a fully qualified unicast DNS name (ASCII or Punycode), or a literal IPv4/IPv6 address. If the physical interface is ambiguous or the lookup returns no usable addresses, startup or the outbound dial fails with `UNDERLAY_FAILED` rather than querying the tunnel DNS or an unscoped resolver. `NWPathMonitor` does not expose a distinct DNS-server-list change event; the example does not restart the engine on a DNS-only change that leaves the path snapshot unchanged.
 
 ## Import format

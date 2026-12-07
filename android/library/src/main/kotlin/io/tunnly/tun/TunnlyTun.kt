@@ -186,8 +186,8 @@ object TunnlyTun {
     fun prepare(kind: ProfileKind, raw: String, assets: String = ""): TunnelProfile =
         nativeCall { TunnelProfile(Mobile.prepare(kind.wireName, raw, assets)) }
 
-    /** Starts on a duplicate of the original [tun]; the caller keeps its descriptor. */
+    /** Starts on a duplicate of [tun]. Pass null for [link] to wait offline for a network update. */
     @JvmStatic
-    fun start(profile: TunnelProfile, tun: ParcelFileDescriptor, mtu: Int, link: AndroidLink): TunnelSession =
-        nativeCall { TunnelSession(Mobile.startFD(profile.native, tun.fd.toLong(), mtu.toLong(), link.native)) }
+    fun start(profile: TunnelProfile, tun: ParcelFileDescriptor, mtu: Int, link: AndroidLink?): TunnelSession =
+        nativeCall { TunnelSession(Mobile.startFD(profile.native, tun.fd.toLong(), mtu.toLong(), link?.native)) }
 }

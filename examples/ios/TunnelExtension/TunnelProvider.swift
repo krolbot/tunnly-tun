@@ -135,7 +135,8 @@ final class TunnelProvider: NEPacketTunnelProvider {
             let id = pending.id
             lifecycleQueue.asyncAfter(deadline: .now() + .seconds(15)) { [weak self] in
                 guard let self, self.pendingStart?.id == id else { return }
-                self.failStart(ProviderError.startTimeout)
+                let waitingForNetwork = self.underlay != nil && !self.session.isStarted
+                self.failStart(waitingForNetwork ? ProviderError.noUsableNetwork : ProviderError.startTimeout)
             }
 
             setTunnelNetworkSettings(settings) { [weak self] error in
@@ -179,13 +180,7 @@ final class TunnelProvider: NEPacketTunnelProvider {
             return
         }
 
-        guard let pendingStart else { return }
-        guard let link else {
-            underlay?.stop()
-            underlay = nil
-            completePending(ProviderError.noUsableNetwork)
-            return
-        }
+        guard let pendingStart, let link else { return }
 
         do {
             try session.start(profile: pendingStart.profile, mtu: pendingStart.mtu, link: link)

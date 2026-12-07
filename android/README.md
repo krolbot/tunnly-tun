@@ -22,7 +22,7 @@ passes only the raw descriptor; the Go runtime duplicates it. `AndroidLink`
 runs `VpnService.protect`, `Network.bindSocket`, and DNS through one immutable
 `Network` generation. The gateway DNS query uses Android's `DnsResolver` and
 is cancelled if no result arrives within two seconds. It never falls back to
-the default network. `session.updateNetwork(epoch, null)` reports offline.
+the default network. Pass `null` as the initial link or call `session.updateNetwork(epoch, null)` to wait offline. Pass a link with a newer epoch to start the engine on the existing TUN.
 `TunnelProfile.networkPlan` and `TunnelSession.state()` return Kotlin types;
 callers do not need to import the generated Java bridge or parse its JSON.
 
