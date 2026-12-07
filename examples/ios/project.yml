@@ -42,6 +42,11 @@ targets:
     dependencies:
       - package: TunnlyTunApple
         product: TunnlyTunApple
+      # SwiftPM links the selected XCFramework slice. Embed its actual build product.
+      - framework: TunnlyTunApple.framework
+        implicit: true
+        link: false
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(TUNNEL_EXTENSION_BUNDLE_IDENTIFIER)
