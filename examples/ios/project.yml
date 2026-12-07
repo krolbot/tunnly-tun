@@ -42,6 +42,7 @@ targets:
     dependencies:
       - package: TunnlyTunApple
         product: TunnlyTunApple
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(TUNNEL_EXTENSION_BUNDLE_IDENTIFIER)

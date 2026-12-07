@@ -150,7 +150,7 @@ public final class TunnelSession {
             let encoder = JSONEncoder()
             let installed = String(decoding: try encoder.encode(installedPlan), as: UTF8.self)
             let desired = String(decoding: try encoder.encode(desiredPlan), as: UTF8.self)
-            return ProfileReplacement(try value.replaceProfile(profile.value, installed: installed, desired: desired))
+            return ProfileReplacement(try value.replace(profile.value, installed: installed, desired: desired))
         }
     }
 
