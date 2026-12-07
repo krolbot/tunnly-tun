@@ -410,15 +410,34 @@ func (d underlayDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.De
 	if !dest.Address.Family().IsDomain() {
 		return d.DefaultSystemDialer.Dial(ctx, src, dest, opts)
 	}
-	ips, err := r.underlay.Resolve(ctx, dest.Address.Domain())
-	if err != nil || len(ips) == 0 {
-		return nil, engine.ErrUnderlay
+	host := dest.Address.Domain()
+	var addresses []xnet.Address
+	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) > 0 && outbounds[len(outbounds)-1].Name == "freedom" {
+		// A direct outbound can reach this dialer with a sniffed user hostname.
+		// It is not a gateway and must not be sent to the physical resolver.
+		ips, err := internet.LookupForIP(host, internet.DomainStrategy_FORCE_IP, src)
+		if err != nil {
+			return nil, err
+		}
+		for _, ip := range ips {
+			addresses = append(addresses, xnet.IPAddress(ip))
+		}
+	} else {
+		ips, err := r.underlay.Resolve(ctx, host)
+		if err != nil || len(ips) == 0 {
+			return nil, engine.ErrUnderlay
+		}
+		for _, ip := range ips {
+			addresses = append(addresses, xnet.IPAddress(ip.AsSlice()))
+		}
 	}
-	for _, ip := range ips {
+	var err error = engine.ErrUnderlay
+	for _, address := range addresses {
 		if r.ctx.Err() != nil || ctx.Err() != nil {
 			return nil, engine.ErrUnderlay
 		}
-		dest.Address = xnet.IPAddress(ip.AsSlice())
+		dest.Address = address
 		c, e := d.DefaultSystemDialer.Dial(ctx, src, dest, opts)
 		if e == nil {
 			return c, nil

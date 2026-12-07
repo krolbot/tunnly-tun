@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package io.tunnly.tun
 
+import android.net.DnsResolver
 import android.net.Network
 import android.net.VpnService
+import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import io.tunnly.tun.nativebridge.mobile.Link
 import io.tunnly.tun.nativebridge.mobile.Mobile
@@ -11,6 +13,10 @@ import io.tunnly.tun.nativebridge.mobile.Profile
 import io.tunnly.tun.nativebridge.mobile.Session
 import org.json.JSONObject
 import java.io.IOException
+import java.net.InetAddress
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /** Profile formats accepted by the native runtime. */
 enum class ProfileKind(internal val wireName: String) {
@@ -143,12 +149,34 @@ class AndroidLink(vpnService: VpnService, network: Network) {
             }
         }
 
-        override fun resolve(host: String): String = try {
-            network.getAllByName(host).mapNotNull { it.hostAddress }.joinToString("\n")
-        } catch (_: IOException) {
-            ""
-        } catch (_: SecurityException) {
-            ""
+        override fun resolve(host: String): String {
+            val cancellation = CancellationSignal()
+            val result = CompletableFuture<String>()
+            return try {
+                DnsResolver.getInstance().query(
+                    network, host, DnsResolver.FLAG_EMPTY, { it.run() }, cancellation,
+                    object : DnsResolver.Callback<List<InetAddress>> {
+                        override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
+                            val addresses = if (rcode == 0) answer.mapNotNull { it.hostAddress } else emptyList()
+                            result.complete(addresses.joinToString("\n"))
+                        }
+
+                        override fun onError(error: DnsResolver.DnsException) {
+                            result.complete("")
+                        }
+                    },
+                )
+                result.get(2, TimeUnit.SECONDS)
+            } catch (_: TimeoutException) {
+                ""
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                ""
+            } catch (_: SecurityException) {
+                ""
+            } finally {
+                cancellation.cancel()
+            }
         }
     }
 }

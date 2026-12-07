@@ -30,9 +30,9 @@ xcodebuild -project TunnlyTunHost.xcodeproj -scheme Host -configuration Release 
 
 ## Network ownership and DNS
 
-`ProviderOwnedUnderlay` uses `NWPathMonitor` to create one immutable link generation for each usable physical path. It ignores identical path snapshots. The sample does not observe DNS-only changes on iOS because its first-hop resolver is disabled. The public packet interface remains `NEPacketTunnelFlow`; the sample never scans for or adopts a tunnel file descriptor.
+`ProviderOwnedUnderlay` uses `NWPathMonitor` to create one link generation per usable path. It rejects answers from a retired generation and ignores identical path snapshots. The public packet interface is `NEPacketTunnelFlow`; the sample never scans for or adopts a tunnel file descriptor.
 
-Network Extension has no public equivalent of Android's socket-protection API, nor a public resolver that binds arbitrary Go sockets to a selected `NWPath`. The sample therefore fails closed for names: its resolver returns no addresses, so all AmneziaWG peer endpoints and Xray remote gateways must be literal IPv4 or IPv6 addresses. The core accepts literal endpoints without calling the resolver. A hostname makes startup or the outbound dial fail instead of using VPN DNS or a system DNS fallback.
+The provider uses ordinary sockets in the Network Extension process for tunnel transport. For a first-hop gateway hostname, the sample calls `DNSServiceGetAddrInfo` scoped to the interface index of a single identifiable Wi-Fi, Ethernet, or cellular path. It asks for the IP families the path supports and waits up to two seconds. Use a fully qualified unicast DNS name (ASCII or Punycode), or a literal IPv4/IPv6 address. If the physical interface is ambiguous or the lookup returns no usable addresses, startup or the outbound dial fails with `UNDERLAY_FAILED` rather than querying the tunnel DNS or an unscoped resolver. `NWPathMonitor` does not expose a distinct DNS-server-list change event; the example does not restart the engine on a DNS-only change that leaves the path snapshot unchanged.
 
 ## Import format
 
@@ -46,12 +46,13 @@ Import a JSON file such as:
     "addresses": ["198.18.0.1/30"],
     "routes": ["0.0.0.0/0"],
     "dns": ["192.0.2.53"],
+    "searchDomains": ["example.net"],
     "mtu": 1400
   }
 }
 ```
 
-`raw` is the native Xray JSON or AmneziaWG quick-config. For Xray supply `interfacePlan` and replace the example DNS address with a resolver reachable via your test outbound. The Xray JSON itself also needs [explicit routed `dns.servers`](../../internal/xray/README.md); the host's `interfacePlan.dns` does not replace them. For AWG omit `interfacePlan`; the core returns the settings from the quick config. If AWG omits `MTU`, the example uses 1280 for both the system interface and the engine. A route or DNS server whose IP family has no tunnel address is rejected. The optional `assets` field names an extension-readable geodata directory. Keep imported credentials out of Git and logs.
+`raw` is the native Xray JSON or AmneziaWG quick-config. For Xray supply `interfacePlan` and replace the example DNS address with a resolver reachable via your outbound. `searchDomains` is optional and applies to the host's tunnel DNS, not to the gateway lookup. The Xray JSON itself also needs [explicit routed `dns.servers`](../../internal/xray/README.md); the host's `interfacePlan.dns` does not replace them. For AWG omit `interfacePlan`; the core returns the settings from the quick config. If AWG omits `MTU`, the example uses 1280 for both the system interface and the engine. A route or DNS server whose IP family has no tunnel address is rejected. The optional `assets` field names an extension-readable geodata directory. Keep imported credentials out of Git and logs.
 
 `PacketFlowAdapter` keeps exactly one outstanding `readPackets` request. On stop/restart it fences input by `PacketPipe.Generation`, drops a late prior callback before issuing the next read, and treats `writePackets == false` as a terminal packet-flow failure.
 

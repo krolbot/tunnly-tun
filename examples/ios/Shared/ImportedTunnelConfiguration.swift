@@ -5,6 +5,7 @@ struct SampleInterfacePlan: Codable {
     let addresses: [String]
     let routes: [String]
     let dns: [String]
+    let searchDomains: [String]?
     let mtu: Int
 }
 

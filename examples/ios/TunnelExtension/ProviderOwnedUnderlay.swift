@@ -8,6 +8,21 @@ final class ProviderOwnedUnderlay {
     private final class Generation {
         private let lock = NSLock()
         private var active = true
+        private let dnsInterface: UInt32?
+        private let ipv4: Bool
+        private let ipv6: Bool
+
+        init(path: NWPath) {
+            let physical = path.availableInterfaces.filter { interface in
+                switch interface.type {
+                case .wifi, .cellular, .wiredEthernet: return path.usesInterfaceType(interface.type)
+                default: return false
+                }
+            }
+            dnsInterface = physical.count == 1 ? UInt32(exactly: physical[0].index) : nil
+            ipv4 = path.supportsIPv4
+            ipv6 = path.supportsIPv6
+        }
 
         func invalidate() {
             lock.lock()
@@ -16,9 +31,19 @@ final class ProviderOwnedUnderlay {
         }
 
         func protects(_ fd: Int) -> Bool {
+            fd >= 0 && isActive
+        }
+
+        func resolve(_ host: String) -> [String] {
+            guard isActive, let dnsInterface else { return [] }
+            let addresses = PhysicalGatewayDNS.resolve(host, on: dnsInterface, ipv4: ipv4, ipv6: ipv6)
+            return isActive ? addresses : []
+        }
+
+        private var isActive: Bool {
             lock.lock()
             defer { lock.unlock() }
-            return active && fd >= 0
+            return active
         }
     }
 
@@ -59,12 +84,12 @@ final class ProviderOwnedUnderlay {
 
         let link: ProviderLink?
         if path.status == .satisfied {
-            let generation = Generation()
+            let generation = Generation(path: path)
             current = generation
-            // iOS exposes no VpnService-style FD protection or path-bound resolver for Go sockets.
+            // Network Extension routes the provider's tunnel connection. The link rejects retired generations.
             link = ProviderLink(
                 protect: { [weak generation] fd in generation?.protects(fd) ?? false },
-                resolve: { _ in [] }
+                resolve: { [weak generation] host in generation?.resolve(host) ?? [] }
             )
         } else {
             current = nil

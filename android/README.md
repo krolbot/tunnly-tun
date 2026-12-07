@@ -20,7 +20,9 @@ go tool gomobile bind \
 The host owns its `VpnService` and original `ParcelFileDescriptor`. `start`
 passes only the raw descriptor; the Go runtime duplicates it. `AndroidLink`
 runs `VpnService.protect`, `Network.bindSocket`, and DNS through one immutable
-`Network` generation. `session.updateNetwork(epoch, null)` reports offline.
+`Network` generation. The gateway DNS query uses Android's `DnsResolver` and
+is cancelled if no result arrives within two seconds. It never falls back to
+the default network. `session.updateNetwork(epoch, null)` reports offline.
 `TunnelProfile.networkPlan` and `TunnelSession.state()` return Kotlin types;
 callers do not need to import the generated Java bridge or parse its JSON.
 

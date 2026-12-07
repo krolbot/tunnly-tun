@@ -121,7 +121,10 @@ final class TunnelProvider: NEPacketTunnelProvider {
             )
             let plan: TunnelNetworkPlan
             if kind == .xray, let hostPlan = configuration.interfacePlan {
-                plan = TunnelNetworkPlan(addresses: hostPlan.addresses, routes: hostPlan.routes, dns: hostPlan.dns, mtu: hostPlan.mtu)
+                plan = TunnelNetworkPlan(
+                    addresses: hostPlan.addresses, routes: hostPlan.routes, dns: hostPlan.dns,
+                    searchDomains: hostPlan.searchDomains ?? [], mtu: hostPlan.mtu
+                )
             } else {
                 plan = profile.networkPlan
             }
