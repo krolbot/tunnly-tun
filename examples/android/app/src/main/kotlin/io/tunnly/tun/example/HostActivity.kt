@@ -21,6 +21,7 @@ class HostActivity : Activity() {
     private var profile: JSONObject? = null
     private lateinit var status: TextView
     private lateinit var diagnostics: LinearLayout
+    private var requestId = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -46,9 +47,8 @@ class HostActivity : Activity() {
             addView(Button(context).apply {
                 text = "Disconnect"
                 setOnClickListener {
-                    diagnostics.removeAllViews()
-                    ExampleVpnService.disconnect(this@HostActivity)
                     status.text = "Disconnect requested."
+                    ExampleVpnService.disconnect(this@HostActivity, statusReply())
                 }
             })
             diagnostics = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
@@ -97,11 +97,22 @@ class HostActivity : Activity() {
             val plan = config.optJSONObject("interfacePlan")
             require(kind != ProfileKind.XRAY || plan != null)
             showDiagnostics(config.optJSONObject("diagnostics"))
-            ExampleVpnService.connect(this, kind, config.getString("raw"), config.optString("assets"), plan?.toString())
             status.text = "Connection requested."
+            ExampleVpnService.connect(this, kind, config.getString("raw"), config.optString("assets"), plan?.toString(), statusReply())
         } catch (_: Exception) {
             profile = null
             status.text = "Could not import or start this profile."
+        }
+    }
+
+    private fun statusReply(): ResultReceiver {
+        val id = ++requestId
+        return object : ResultReceiver(mainHandler) {
+            override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                if (id != requestId) return
+                status.text = resultData?.getString(ExampleVpnService.EXTRA_RESULT) ?: return
+                if (resultCode == ExampleVpnService.RESULT_DISCONNECTED) diagnostics.removeAllViews()
+            }
         }
     }
 

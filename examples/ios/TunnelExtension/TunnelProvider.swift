@@ -125,9 +125,9 @@ final class TunnelProvider: NEPacketTunnelProvider {
             } else {
                 plan = profile.networkPlan
             }
-            let settings = try TunnelSettings.make(from: plan)
+            let (settings, mtu) = try TunnelSettings.make(from: plan, defaultMTU: kind == .amneziaWG ? 1280 : nil)
             diagnostics = configuration.diagnostics
-            let pending = PendingStart(profile: profile, mtu: plan.mtu, completion: completion)
+            let pending = PendingStart(profile: profile, mtu: mtu, completion: completion)
             pendingStart = pending
             let id = pending.id
             lifecycleQueue.asyncAfter(deadline: .now() + .seconds(15)) { [weak self] in

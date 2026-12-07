@@ -51,7 +51,7 @@ Import a JSON file such as:
 }
 ```
 
-`raw` is the native Xray JSON or AmneziaWG quick-config. For Xray supply `interfacePlan` and replace the example DNS address with a resolver reachable via your test outbound. The Xray JSON itself also needs [explicit routed `dns.servers`](../../internal/xray/README.md); the host's `interfacePlan.dns` does not replace them. For AWG omit `interfacePlan`; the core returns the settings from the quick config. The optional `assets` field names an extension-readable geodata directory. Keep imported credentials in Files or the shared App Group; do not add them to this repository.
+`raw` is the native Xray JSON or AmneziaWG quick-config. For Xray supply `interfacePlan` and replace the example DNS address with a resolver reachable via your test outbound. The Xray JSON itself also needs [explicit routed `dns.servers`](../../internal/xray/README.md); the host's `interfacePlan.dns` does not replace them. For AWG omit `interfacePlan`; the core returns the settings from the quick config. If AWG omits `MTU`, the example uses 1280 for both the system interface and the engine. A route or DNS server whose IP family has no tunnel address is rejected. The optional `assets` field names an extension-readable geodata directory. Keep imported credentials out of Git and logs.
 
 `PacketFlowAdapter` keeps exactly one outstanding `readPackets` request. On stop/restart it fences input by `PacketPipe.Generation`, drops a late prior callback before issuing the next read, and treats `writePackets == false` as a terminal packet-flow failure.
 
