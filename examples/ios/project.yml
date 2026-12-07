@@ -40,10 +40,13 @@ targets:
     entitlements:
       path: TunnelExtension/TunnelExtension.entitlements
     dependencies:
-      - framework: Frameworks/TunnlyTunApple.xcframework
-        embed: true
+      - package: TunnlyTunApple
+        product: TunnlyTunApple
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(TUNNEL_EXTENSION_BUNDLE_IDENTIFIER)
         INFOPLIST_FILE: TunnelExtension/Info.plist
         CODE_SIGN_ENTITLEMENTS: TunnelExtension/TunnelExtension.entitlements
+packages:
+  TunnlyTunApple:
+    path: Frameworks

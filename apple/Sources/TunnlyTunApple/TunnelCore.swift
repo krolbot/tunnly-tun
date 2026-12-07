@@ -23,6 +23,7 @@ public enum TunnelCoreError: String, LocalizedError, Decodable {
     case cancelled = "CANCELLED"
     case probeFailed = "PROBE_FAILED"
     case noAvailableCandidate = "NO_AVAILABLE_CANDIDATE"
+    case networkPlanChangeRequired = "NETWORK_PLAN_CHANGE_REQUIRED"
     case bridgeFailure = "BRIDGE_FAILURE"
 
     public var errorDescription: String? { rawValue }
@@ -33,7 +34,7 @@ public struct PreparedTunnelProfile {
     public let networkPlan: TunnelNetworkPlan
 }
 
-public struct TunnelNetworkPlan: Decodable {
+public struct TunnelNetworkPlan: Codable {
     public let addresses: [String]
     public let routes: [String]
     public let dns: [String]
@@ -72,6 +73,15 @@ public enum TunnelPhase: String, Decodable {
     case starting, running, recovering, offline, stopping, stopped, failed
 }
 
+/// Core packet boundary counts, not confirmation of delivery to a remote endpoint.
+public struct TunnelTraffic: Decodable {
+    public let fromTunPackets: Int64
+    public let fromTunBytes: Int64
+    public let toTunPackets: Int64
+    public let toTunBytes: Int64
+    public let queueDrops: Int64
+}
+
 public struct TunnelState: Decodable {
     /// `running` means the engine started, not that a remote endpoint is reachable.
     public let status: TunnelPhase
@@ -80,6 +90,8 @@ public struct TunnelState: Decodable {
     public let engineGeneration: Int64
     public let selectedOutbound: String?
     public let autoStatus: String?
+    public let replacingProfile: Bool
+    public let traffic: TunnelTraffic
 }
 
 /// Keep one session wrapper per packet flow and call it from a serial lifecycle queue.
@@ -101,13 +113,18 @@ public final class TunnelSession {
     }
 
     public func start(profile: PreparedTunnelProfile, mtu: Int, link: ProviderLink) throws {
+        try start(profile: profile, mtu: mtu, link: Optional(link))
+    }
+
+    /// Pass nil to start offline and wait for an update to the physical network.
+    public func start(profile: PreparedTunnelProfile, mtu: Int, link: ProviderLink?) throws {
         guard value == nil else { throw TunnelCoreError.busy }
 
         var error: NSError?
         guard let pipe = TTMobileNewPacketPipe(mtu, &error) else {
             throw bridgeError(error)
         }
-        guard let session = TTMobileStart(profile.value, pipe, NativeLink(link), &error) else {
+        guard let session = TTMobileStart(profile.value, pipe, link.map(NativeLink.init), &error) else {
             pipe.close()
             throw bridgeError(error)
         }
@@ -122,6 +139,19 @@ public final class TunnelSession {
     public func state() throws -> TunnelState {
         guard let value else { throw TunnelCoreError.stopped }
         return try nativeCall { try JSONDecoder().decode(TunnelState.self, from: Data(value.state().utf8)) }
+    }
+
+    /// Changes engines on the current TUN. Pass the exact installed and proposed settings.
+    public func replaceProfile(
+        _ profile: PreparedTunnelProfile, installedPlan: TunnelNetworkPlan, desiredPlan: TunnelNetworkPlan
+    ) throws -> ProfileReplacement {
+        guard let value else { throw TunnelCoreError.stopped }
+        return try nativeCall {
+            let encoder = JSONEncoder()
+            let installed = String(decoding: try encoder.encode(installedPlan), as: UTF8.self)
+            let desired = String(decoding: try encoder.encode(desiredPlan), as: UTF8.self)
+            return ProfileReplacement(try value.replaceProfile(profile.value, installed: installed, desired: desired))
+        }
     }
 
     public func updateNetwork(epoch: Int64, link: ProviderLink?) throws {
@@ -152,12 +182,48 @@ public final class TunnelSession {
     }
 }
 
+public enum ProfileReplacementOutcome: String {
+    case committed, rolledBack, rollbackFailed, cancelled, stopUnconfirmed
+}
+
+public struct ProfileReplacementResult {
+    public let outcome: ProfileReplacementOutcome
+    public let candidateError: TunnelCoreError?
+    public let error: TunnelCoreError?
+    public let networkEpoch: Int64
+    public let engineGeneration: Int64
+}
+
+public final class ProfileReplacement {
+    private let value: TTMobileReplacement
+    fileprivate init(_ value: TTMobileReplacement) { self.value = value }
+
+    /// Call off the main and lifecycle queues. A timeout ends this wait, not the operation.
+    public func wait(timeoutMs: Int = 5_000) throws -> ProfileReplacementResult {
+        try nativeCall {
+            let result = try value.awaitResult(timeoutMs)
+            guard let outcome = ProfileReplacementOutcome(rawValue: result.outcome) else { throw TunnelCoreError.bridgeFailure }
+            return ProfileReplacementResult(
+                outcome: outcome,
+                candidateError: replacementError(result.candidateError),
+                error: replacementError(result.errorCode),
+                networkEpoch: result.networkEpoch,
+                engineGeneration: result.engineGeneration
+            )
+        }
+    }
+}
+
 public final class LatencyProbe {
     private let value: TTMobileProbe
     fileprivate init(_ value: TTMobileProbe) { self.value = value }
     public func cancel() { value.cancel() }
     /// Call on a background worker; this waits for the bounded probe.
     public func wait() throws -> Int64 { try nativeCall { try value.awaitResult().latencyMs } }
+}
+
+private func replacementError(_ code: String) -> TunnelCoreError? {
+    code.isEmpty ? nil : (TunnelCoreError(rawValue: code) ?? .bridgeFailure)
 }
 
 private func bridgeError(_ error: NSError?) -> TunnelCoreError {

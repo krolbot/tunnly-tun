@@ -23,7 +23,7 @@ jobs:
           consumer=$(mktemp -d)
           trap 'rm -rf -- "$consumer"' EXIT
           git archive HEAD examples/ios | tar -xf - -C "$consumer"
-          cp -R dist/TunnlyTunApple.xcframework "$consumer/examples/ios/Frameworks/"
+          unzip -oq dist/TunnlyTunApple.zip Package.swift 'TunnlyTunApple.xcframework/*' -d "$consumer/examples/ios/Frameworks"
           cd "$consumer/examples/ios"
           xcrun --sdk macosx swiftc Shared/ImportedTunnelConfiguration.swift Tests/DiagnosticsCheck.swift -o "$consumer/diagnostics-check"
           "$consumer/diagnostics-check"

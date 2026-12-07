@@ -21,6 +21,7 @@ var (
 	ErrCancelled   = errors.New("CANCELLED")
 	ErrProbe       = errors.New("PROBE_FAILED")
 	ErrNoCandidate = errors.New("NO_AVAILABLE_CANDIDATE")
+	ErrPlanChange  = errors.New("NETWORK_PLAN_CHANGE_REQUIRED")
 )
 
 type NetworkPlan struct {

@@ -15,6 +15,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {"android": ("arm64", "amd64"), "ios": ("arm64", "amd64")}
+ANDROID_COORDINATE = "io.tunnly.tun:tunnly-tun-android:1.0.0"
 
 
 def command(*args, env=None):
@@ -139,31 +140,75 @@ def main():
     status = command("git", "status", "--porcelain", "--untracked-files=all")
     if status:
         raise ValueError(f"Build source has uncommitted changes:\n{status}")
-    with zipfile.ZipFile(dist / f"{name}.zip", "w", zipfile.ZIP_DEFLATED) as bundle:
+    archive = dist / f"{name}.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+        files = {}
+
+        def write_file(file, destination):
+            bundle.write(file, destination)
+            files[destination] = digest(file)
+
+        def write_bytes(content, destination):
+            bundle.writestr(destination, content)
+            files[destination] = hashlib.sha256(content).hexdigest()
+
         for file in ("LICENSE", "THIRD_PARTY_NOTICES.md", "go.mod", "go.sum"):
-            bundle.write(ROOT / file, file)
+            write_file(ROOT / file, file)
         for file in notices(goroot):
             if file.is_file():
-                bundle.write(file, "licenses/go/" + file.relative_to(goroot).as_posix())
+                write_file(file, "licenses/go/" + file.relative_to(goroot).as_posix())
         for key, directory in sorted(dependencies.items()):
             escaped = "".join("!" + c.lower() if c.isupper() else c for c in key)
             module, version = escaped.rsplit("@", 1)
-            files = [file for file in notices(directory) if file.is_file()]
-            if not files:
+            notice_files = [file for file in notices(directory) if file.is_file()]
+            if not notice_files:
                 raise ValueError(f"No license notices for {key}")
             path, raw_version = key.rsplit("@", 1)
             inventory["modules"].append({"moduleVersion": key, "goSum": checksums[path, raw_version],
                                          "source": f"https://proxy.golang.org/{module}/@v/{version}.zip"})
             if path == "github.com/juju/ratelimit":
-                bundle.write(ROOT / "licenses/GPL-3.0.txt", "licenses/" + key + "/GPL-3.0.txt")
-            for file in files:
-                bundle.write(file, "licenses/" + key + "/" + file.relative_to(directory).as_posix())
-        files = [artifact] if artifact.is_file() else sorted(p for p in artifact.rglob("*") if p.is_file())
-        inventory["files"] = {p.relative_to(dist).as_posix(): digest(p) for p in files}
-        for path in files:
-            bundle.write(path, path.relative_to(dist).as_posix())
+                write_file(ROOT / "licenses/GPL-3.0.txt", "licenses/" + key + "/GPL-3.0.txt")
+            for file in notice_files:
+                write_file(file, "licenses/" + key + "/" + file.relative_to(directory).as_posix())
+        if platform == "android":
+            group, artifact_id, version = ANDROID_COORDINATE.split(":")
+            repository = f"maven/{group.replace('.', '/')}/{artifact_id}/{version}"
+            write_file(artifact, f"{repository}/{artifact_id}-{version}.aar")
+            pom = f'''<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>{group}</groupId>
+  <artifactId>{artifact_id}</artifactId>
+  <version>{version}</version>
+  <packaging>aar</packaging>
+  <dependencies>
+    <dependency>
+      <groupId>org.jetbrains.kotlin</groupId>
+      <artifactId>kotlin-stdlib</artifactId>
+      <version>2.2.10</version>
+    </dependency>
+  </dependencies>
+</project>
+'''.encode()
+            write_bytes(pom, f"{repository}/{artifact_id}-{version}.pom")
+        else:
+            write_file(ROOT / "examples/ios/Frameworks/Package.swift", "Package.swift")
+            for path in sorted(p for p in artifact.rglob("*") if p.is_file()):
+                write_file(path, path.relative_to(dist).as_posix())
+        inventory["files"] = dict(sorted(files.items()))
         bundle.writestr("inventory.json", json.dumps(inventory, indent=2) + "\n")
-    archive = dist / f"{name}.zip"
+    with zipfile.ZipFile(archive) as bundle:
+        recorded = json.loads(bundle.read("inventory.json"))["files"]
+        actual = {}
+        for entry in bundle.infolist():
+            if entry.filename == "inventory.json":
+                continue
+            if entry.filename in actual:
+                raise ValueError(f"Duplicate archive entry: {entry.filename}")
+            with bundle.open(entry) as stream:
+                actual[entry.filename] = hashlib.file_digest(stream, "sha256").hexdigest()
+        if recorded != actual:
+            raise ValueError("Package inventory does not match archive contents")
     (dist / f"{archive.name}.sha256").write_text(f"{digest(archive)}  {archive.name}\n")
 
 

@@ -28,8 +28,7 @@ python3 "$root/scripts/package-sdk.py" android
 consumer=$(mktemp -d)
 trap 'rm -rf -- "$consumer"' EXIT
 git -C "$root" archive HEAD examples/android | tar -xf - -C "$consumer"
-mkdir "$consumer/dist"
-cp "$aar" "$consumer/dist/"
+unzip -q "$root/dist/tunnly-tun-android.zip" -d "$consumer/sdk"
 gradle -p "$consumer/examples/android" :app:assembleDebug
 apk=examples/android/app/build/outputs/apk/debug/app-debug.apk
 install -D "$consumer/$apk" "$root/$apk"

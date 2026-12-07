@@ -136,29 +136,33 @@ const (
 )
 
 type sessionState struct {
-	Status     phase  `json:"status"`
-	Error      string `json:"error,omitempty"`
-	Epoch      int64  `json:"networkEpoch"`
-	Engine     int64  `json:"engineGeneration"`
-	Selected   string `json:"selectedOutbound,omitempty"`
-	AutoStatus string `json:"autoStatus,omitempty"`
+	Status     phase           `json:"status"`
+	Error      string          `json:"error,omitempty"`
+	Epoch      int64           `json:"networkEpoch"`
+	Engine     int64           `json:"engineGeneration"`
+	Selected   string          `json:"selectedOutbound,omitempty"`
+	AutoStatus string          `json:"autoStatus,omitempty"`
+	Replacing  bool            `json:"replacingProfile"`
+	Traffic    trafficSnapshot `json:"traffic"`
 }
 type Session struct {
-	mu      sync.Mutex
-	profile *Profile
-	mtu     int
-	open    func() (engine.Port, error)
-	release func()
-	epoch   int64
-	link    Link
-	current *attempt
-	closing bool
-	signal  chan struct{}
-	changed chan struct{}
-	done    chan struct{}
-	state   sessionState
-	auto    *autoConfig
-	manual  bool
+	mu          sync.Mutex
+	profile     *Profile
+	mtu         int
+	open        func() (engine.Port, error)
+	release     func()
+	epoch       int64
+	link        Link
+	current     *attempt
+	closing     bool
+	signal      chan struct{}
+	changed     chan struct{}
+	done        chan struct{}
+	state       sessionState
+	auto        *autoConfig
+	manual      bool
+	replacement *replacement
+	traffic     *packetTraffic
 }
 
 // Start accepts a nil link to wait offline for the first physical network.
@@ -193,7 +197,12 @@ func start(p *Profile, mtu int, link Link, open func() (engine.Port, error), rel
 func (s *Session) State() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(s.state)
+	v := s.state
+	v.Replacing = s.replacement != nil
+	if s.traffic != nil {
+		v.Traffic = s.traffic.snapshot()
+	}
+	b, _ := json.Marshal(v)
 	return string(b)
 }
 
@@ -275,6 +284,7 @@ func (s *Session) run() {
 			defer owner.Unlock()
 			owner.active = false
 			s.publishLocked(stopped, nil)
+			s.finishReplacementLocked(replaceCancelled, engine.ErrCancelled)
 		}
 		close(s.done)
 	}()
@@ -304,15 +314,30 @@ func (s *Session) run() {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		a := &attempt{ctx: ctx, cancel: cancel}
+		transaction := s.replacement
+		profile := s.profile
+		tryingCandidate := transaction != nil && transaction.candidateError == ""
+		if tryingCandidate {
+			profile = transaction.profile
+		}
 		s.current = a
 		s.state.Engine++
+		traffic := &packetTraffic{}
+		s.traffic = traffic
 		s.publishLocked(starting, nil)
 		s.mu.Unlock()
 		rawPort, err := s.open()
 		var port *attemptPort
 		if err == nil {
-			port = &attemptPort{Port: rawPort, failed: make(chan struct{})}
-			a.runtime, err = s.profile.start(ctx, port, underlay{ctx, link, func() {
+			port = &attemptPort{Port: rawPort, failed: make(chan struct{}), traffic: traffic, ctx: ctx,
+				ready: make(chan struct{}), closed: make(chan struct{}),
+			}
+			if pp, ok := rawPort.(*packetPort); ok {
+				s.mu.Lock()
+				traffic.queueDrops = pp.queueDrops
+				s.mu.Unlock()
+			}
+			a.runtime, err = profile.start(ctx, port, underlay{ctx, link, func() {
 				s.mu.Lock()
 				if s.current == a && a.ctx.Err() == nil {
 					s.state.Error = code(engine.ErrUnderlay)
@@ -331,7 +356,18 @@ func (s *Session) run() {
 		s.mu.Lock()
 		live := !s.closing && s.epoch == epoch && ctx.Err() == nil
 		if live && err == nil && a.runtime != nil {
+			close(port.ready)
 			s.publishLocked(running, nil)
+			if transaction != nil {
+				if tryingCandidate {
+					s.profile, s.auto = profile, nil
+					s.finishReplacementLocked(committed, nil)
+				} else {
+					s.finishReplacementLocked(rolledBack, nil)
+				}
+				transaction = nil
+			}
+			retries = 0
 			s.launchAutoLocked(a)
 		}
 		if live && err == nil && a.runtime == nil {
@@ -359,10 +395,21 @@ func (s *Session) run() {
 		if cleanup != nil || errors.Is(err, engine.ErrUnconfirmed) {
 			s.closing = true
 			s.publishLocked(failed, engine.ErrUnconfirmed)
+			if tryingCandidate && s.replacement != nil && s.replacement == transaction {
+				s.replacement.candidateError = code(err)
+			}
+			s.finishReplacementLocked(stopUnconfirmed, engine.ErrUnconfirmed)
 			s.mu.Unlock()
 			return
 		}
-		if s.closing || s.epoch != epoch {
+		if s.closing || s.epoch != epoch || transaction != s.replacement {
+			s.mu.Unlock()
+			continue
+		}
+		if transaction != nil && tryingCandidate {
+			transaction.candidateError = code(err)
+			retries = 0
+			s.publishLocked(recovering, err)
 			s.mu.Unlock()
 			continue
 		}
@@ -380,6 +427,7 @@ func (s *Session) run() {
 			continue
 		}
 		s.publishLocked(failed, err)
+		s.finishReplacementLocked(rollbackFailed, err)
 		s.mu.Unlock()
 		<-s.signal
 	}
@@ -396,7 +444,7 @@ func publicError(err error) error {
 	if err == nil {
 		return nil
 	}
-	for _, e := range []error{engine.ErrConfig, engine.ErrStart, engine.ErrPacketIO, engine.ErrUnsupported, engine.ErrUnderlay, engine.ErrBusy, engine.ErrStopped, engine.ErrUnconfirmed, engine.ErrNoNetwork, engine.ErrTimeout, engine.ErrCancelled, engine.ErrProbe, engine.ErrNoCandidate} {
+	for _, e := range []error{engine.ErrConfig, engine.ErrStart, engine.ErrPacketIO, engine.ErrUnsupported, engine.ErrUnderlay, engine.ErrBusy, engine.ErrStopped, engine.ErrUnconfirmed, engine.ErrNoNetwork, engine.ErrTimeout, engine.ErrCancelled, engine.ErrProbe, engine.ErrNoCandidate, engine.ErrPlanChange} {
 		if errors.Is(err, e) {
 			return e
 		}

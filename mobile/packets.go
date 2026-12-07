@@ -2,8 +2,10 @@
 package mobile
 
 import (
+	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/krolbot/tunnly-tun/internal/engine"
 )
@@ -12,31 +14,107 @@ import (
 // underlying handle and must observe the same close result.
 type attemptPort struct {
 	engine.Port
+	ctx       context.Context
+	traffic   *packetTraffic
+	ready     chan struct{}
+	closed    chan struct{}
 	failed    chan struct{}
 	failure   sync.Once
 	closeOnce sync.Once
 	closeErr  error
 }
 
+// Adapter workers may start before their constructor returns. No packet crosses
+// the core boundary until the session owner accepts that exact attempt.
+func (p *attemptPort) available() bool {
+	select {
+	case <-p.ctx.Done():
+		return false
+	case <-p.closed:
+		return false
+	case <-p.ready:
+		return p.ctx.Err() == nil
+	}
+}
+
 func (p *attemptPort) ReadPacket(b []byte) (int, error) {
+	if !p.available() {
+		return 0, io.ErrClosedPipe
+	}
 	n, err := p.Port.ReadPacket(b)
 	if err != nil {
 		p.failure.Do(func() { close(p.failed) })
+	} else if p.ctx.Err() != nil {
+		return 0, io.ErrClosedPipe
+	} else if n > 0 {
+		p.traffic.record(n, false)
 	}
 	return n, err
 }
 
 func (p *attemptPort) WritePacket(b []byte) error {
-	err := p.Port.WritePacket(b)
+	if !p.available() {
+		return io.ErrClosedPipe
+	}
+	var accepted bool
+	var err error
+	if port, ok := p.Port.(*packetPort); ok {
+		accepted, err = port.write(b)
+	} else {
+		err = p.Port.WritePacket(b)
+		accepted = err == nil
+	}
 	if err != nil {
 		p.failure.Do(func() { close(p.failed) })
+	} else if accepted {
+		p.traffic.record(len(b), true)
 	}
 	return err
 }
 
 func (p *attemptPort) Close() error {
-	p.closeOnce.Do(func() { p.closeErr = p.Port.Close() })
+	p.closeOnce.Do(func() {
+		close(p.closed)
+		p.failure.Do(func() { close(p.failed) })
+		p.closeErr = p.Port.Close()
+	})
 	return p.closeErr
+}
+
+type trafficSnapshot struct {
+	FromTunPackets int64 `json:"fromTunPackets"`
+	FromTunBytes   int64 `json:"fromTunBytes"`
+	ToTunPackets   int64 `json:"toTunPackets"`
+	ToTunBytes     int64 `json:"toTunBytes"`
+	QueueDrops     int64 `json:"queueDrops"`
+}
+
+type packetTraffic struct {
+	mu         sync.Mutex
+	totals     trafficSnapshot
+	queueDrops *atomic.Int64 // attachment is protected by the session lock
+}
+
+func (t *packetTraffic) record(n int, toTun bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if toTun {
+		t.totals.ToTunPackets++
+		t.totals.ToTunBytes += int64(n)
+	} else {
+		t.totals.FromTunPackets++
+		t.totals.FromTunBytes += int64(n)
+	}
+}
+
+func (t *packetTraffic) snapshot() trafficSnapshot {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	v := t.totals
+	if t.queueDrops != nil {
+		v.QueueDrops = t.queueDrops.Load()
+	}
+	return v
 }
 
 const queuePackets = 64
@@ -51,9 +129,10 @@ type PacketPipe struct {
 }
 
 type packetPort struct {
-	parent  *PacketPipe
-	in, out chan []byte
-	done    chan struct{}
+	parent     *PacketPipe
+	in, out    chan []byte
+	done       chan struct{}
+	queueDrops *atomic.Int64
 }
 
 func NewPacketPipe(mtu int) (*PacketPipe, error) {
@@ -80,7 +159,7 @@ func (p *PacketPipe) open() (engine.Port, error) {
 	if p.current != nil {
 		return nil, engine.ErrBusy
 	}
-	v := &packetPort{p, make(chan []byte, queuePackets), make(chan []byte, queuePackets), make(chan struct{})}
+	v := &packetPort{p, make(chan []byte, queuePackets), make(chan []byte, queuePackets), make(chan struct{}), new(atomic.Int64)}
 	p.current = v
 	p.generation++
 	p.notify()
@@ -96,6 +175,7 @@ func (p *PacketPipe) SubmitFor(gen int64, b []byte) bool {
 		return false
 	}
 	if len(p.current.in) == cap(p.current.in) {
+		p.current.queueDrops.Add(1)
 		return false
 	}
 	p.current.in <- append([]byte(nil), b...)
@@ -187,20 +267,26 @@ func (v *packetPort) ReadPacket(b []byte) (int, error) {
 	}
 }
 func (v *packetPort) WritePacket(b []byte) error {
+	_, err := v.write(b)
+	return err
+}
+
+func (v *packetPort) write(b []byte) (bool, error) {
 	p := v.parent
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.current != v {
-		return io.ErrClosedPipe
+		return false, io.ErrClosedPipe
 	}
 	if !packetOK(b, p.mtu) {
-		return engine.ErrConfig
+		return false, engine.ErrConfig
 	}
 	if len(v.out) == cap(v.out) {
-		return nil
-	} // A saturated interface drops packets; the IP peer retries where applicable.
+		v.queueDrops.Add(1)
+		return false, nil
+	}
 	v.out <- append([]byte(nil), b...)
-	return nil
+	return true, nil
 }
 func packetOK(b []byte, mtu int) bool {
 	return len(b) > 0 && len(b) <= mtu && ((b[0]>>4 == 4 && len(b) >= 20) || (b[0]>>4 == 6 && len(b) >= 40))

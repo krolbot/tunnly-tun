@@ -10,11 +10,11 @@ On macOS, install Go 1.27.4, Python 3.11+, Xcode, and XcodeGen. From a clean che
 ./scripts/build-apple.sh
 ```
 
-The command builds `dist/TunnlyTunApple.xcframework`, including the Go core, and `dist/TunnlyTunApple.zip` with notices and hashes. The sample links only this prebuilt artifact. Copy it into the sample and generate the project:
+The command builds `dist/TunnlyTunApple.xcframework`, including the Go core, and `dist/TunnlyTunApple.zip` with notices and hashes. The sample links the prebuilt framework through its local Swift package. Extract the bundle and generate the project:
 
 ```sh
 rm -rf examples/ios/Frameworks/TunnlyTunApple.xcframework
-cp -R dist/TunnlyTunApple.xcframework examples/ios/Frameworks/
+unzip -o dist/TunnlyTunApple.zip Package.swift 'TunnlyTunApple.xcframework/*' -d examples/ios/Frameworks
 cd examples/ios
 xcodegen generate
 open TunnlyTunHost.xcodeproj

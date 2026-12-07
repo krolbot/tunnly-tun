@@ -4,13 +4,35 @@ A standalone host-owned mobile packet tunnel library for Xray and AmneziaWG. It 
 
 ## Build and integrate
 
-- **Android 12+ (API 31+, arm64-v8a and x86_64):** use the [Android build instructions](android/README.md) to produce `dist/tunnly-tun-android.aar`. The [sample](examples/android/README.md) depends only on that AAR.
-- **Apple (iOS 15+, arm64 device, arm64/x86_64 simulator):** use the [iOS build instructions](examples/ios/README.md) to produce `dist/TunnlyTunApple.xcframework`. The sample extension consumes the same framework.
+- **Android 12+ (API 31+, arm64-v8a and x86_64):** use the [Android build instructions](android/README.md) to produce `dist/tunnly-tun-android.aar`. The [sample](examples/android/README.md) resolves it from the bundled local Maven repository.
+- **Apple (iOS 15+, arm64 device, arm64/x86_64 simulator):** use the [iOS build instructions](examples/ios/README.md) to produce `dist/TunnlyTunApple.xcframework`. The sample extension consumes it via the bundled Swift package.
 - **Core checks:** `GOTOOLCHAIN=local go test -race ./...` with Go 1.27.4. The tests include real local Xray TCP/UDP packet round trips and an encrypted AmneziaWG round trip to a separate peer.
 
-The host prepares a native [Xray JSON](internal/xray/README.md) or [AmneziaWG quick config](internal/awg/README.md), applies the system interface settings, and starts the session. AWG supplies the settings as a plan; for Xray the host supplies them. A session owns one engine at a time. `running` means started, not reachable. A broken packet port reports `PACKET_IO_FAILED`; the host can stop or submit a newer network epoch to retry on its existing interface. Serialize host lifecycle calls and report network changes with increasing epochs. Stop before replacing the prepared profile; close original platform resources only after stopping. Apple host code supplies its underlay policy; see [gateway DNS in the iOS example](examples/ios/README.md#network-ownership-and-dns).
+The host prepares a native [Xray JSON](internal/xray/README.md) or [AmneziaWG quick config](internal/awg/README.md), applies the system interface settings, and starts the session. AWG supplies the settings as a plan; for Xray the host supplies them. A session owns one engine at a time. `running` means started, not reachable. A broken packet port reports `PACKET_IO_FAILED`; the host can stop or submit a newer network epoch to retry on its existing interface. Serialize host lifecycle calls and report network changes with increasing epochs. Close original platform resources only after stopping. Apple host code supplies its underlay policy; see [gateway DNS in the iOS example](examples/ios/README.md#network-ownership-and-dns).
 
 On Xray, the public API includes a cancellable HTTPS probe of a single outbound and automatic selection for one balancer. Selection changes new connections on the same core and TUN. Network changes may restart the engine on the existing system TUN. AWG does not implement these Xray selection operations.
+
+### Change profiles without rebuilding the system VPN
+
+Call `session.replaceProfile` with the prepared candidate, the effective plan installed by the host, and the effective plan for the candidate. Keep the system interface open. Both plans must include the actual MTU and the same address, route, DNS, and search-domain lists in the same order. For AWG, the lists must also match `profile.networkPlan`; use the active MTU when the profile omits it. `NETWORK_PLAN_CHANGE_REQUIRED` leaves the active engine alone: for a different plan, stop, reconfigure the host interface, and start again.
+
+```kotlin
+val replacement = session.replaceProfile(candidate, installedPlan, desiredPlan)
+// On a background thread, separate from the lifecycle owner:
+val result = replacement.awaitResult()
+```
+
+```swift
+let replacement = try session.replaceProfile(candidate, installedPlan: installedPlan, desiredPlan: desiredPlan)
+// On a background queue, separate from the lifecycle owner:
+let result = try replacement.wait()
+```
+
+`committed` means the candidate started, `rolledBack` means the candidate failed and the previous profile started again, and `rollbackFailed` includes both failure codes. `stopUnconfirmed` blocks any further engine start in that process; `cancelled` means Stop completed before the switch did. A wait timeout does not cancel the switch. If the physical network changes while the switch is pending, the session discards the old attempt and continues on the new network. The VPN interface stays up, but existing TCP/UDP connections may break. The engine start acknowledgement does not verify connectivity to a peer.
+
+`state()` reports `replacingProfile` and traffic counters attached to `engineGeneration`. Counts are packets read from the TUN and writes accepted by its descriptor or packet queue. `queueDrops` counts saturation in the SDK packet pipe, not all OS or remote losses. No payloads or addresses are included.
+
+### Recovery and errors
 
 After a gateway or engine startup failure, the session makes up to three retries on the same physical network, with delays of 0.5, 1, and 2 seconds. A network change or stop interrupts the delay. Invalid profiles, broken packet ports, and unconfirmed cleanup are not retried automatically.
 

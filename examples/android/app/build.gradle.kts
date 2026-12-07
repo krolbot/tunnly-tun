@@ -21,5 +21,5 @@ android {
 }
 
 dependencies {
-    implementation(files("../../../dist/tunnly-tun-android.aar"))
+    implementation("io.tunnly.tun:tunnly-tun-android:1.0.0")
 }

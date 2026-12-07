@@ -6,8 +6,6 @@ import TunnlyTunApple
 final class TunnelProvider: NEPacketTunnelProvider {
     private struct PendingStart {
         let id = UUID()
-        let profile: PreparedTunnelProfile
-        let mtu: Int
         let completion: (Error?) -> Void
     }
 
@@ -130,12 +128,12 @@ final class TunnelProvider: NEPacketTunnelProvider {
             }
             let (settings, mtu) = try TunnelSettings.make(from: plan, defaultMTU: kind == .amneziaWG ? 1280 : nil)
             diagnostics = configuration.diagnostics
-            let pending = PendingStart(profile: profile, mtu: mtu, completion: completion)
+            let pending = PendingStart(completion: completion)
             pendingStart = pending
             let id = pending.id
             lifecycleQueue.asyncAfter(deadline: .now() + .seconds(15)) { [weak self] in
                 guard let self, self.pendingStart?.id == id else { return }
-                let waitingForNetwork = self.underlay != nil && !self.session.isStarted
+                let waitingForNetwork = (try? self.session.state().status) == .offline
                 self.failStart(waitingForNetwork ? ProviderError.noUsableNetwork : ProviderError.startTimeout)
             }
 
@@ -150,6 +148,12 @@ final class TunnelProvider: NEPacketTunnelProvider {
                         self.completePending(ProviderError.cancelled)
                         return
                     }
+                    do {
+                        try self.session.start(profile: profile, mtu: mtu, link: nil)
+                    } catch {
+                        self.failStart(error)
+                        return
+                    }
                     let underlay = ProviderOwnedUnderlay()
                     self.underlay = underlay
                     underlay.start { [weak self, weak underlay] epoch, link in
@@ -158,6 +162,7 @@ final class TunnelProvider: NEPacketTunnelProvider {
                             self.networkDidChange(epoch: epoch, link: link)
                         }
                     }
+                    self.checkStartup(id)
                 }
             }
         } catch {
@@ -166,27 +171,15 @@ final class TunnelProvider: NEPacketTunnelProvider {
     }
 
     private func networkDidChange(epoch: Int64, link: ProviderLink?) {
-        guard !stopping else { return }
-        if session.isStarted {
-            do {
-                try session.updateNetwork(epoch: epoch, link: link)
-            } catch {
-                if pendingStart != nil {
-                    failStart(error)
-                } else {
-                    cancelTunnelWithError(error)
-                }
-            }
-            return
-        }
-
-        guard let pendingStart, let link else { return }
-
+        guard !stopping, session.isStarted else { return }
         do {
-            try session.start(profile: pendingStart.profile, mtu: pendingStart.mtu, link: link)
-            checkStartup(pendingStart.id)
+            try session.updateNetwork(epoch: epoch, link: link)
         } catch {
-            failStart(error)
+            if pendingStart != nil {
+                failStart(error)
+            } else {
+                cancelTunnelWithError(error)
+            }
         }
     }
 

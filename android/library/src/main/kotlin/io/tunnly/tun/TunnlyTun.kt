@@ -10,7 +10,9 @@ import io.tunnly.tun.nativebridge.mobile.Link
 import io.tunnly.tun.nativebridge.mobile.Mobile
 import io.tunnly.tun.nativebridge.mobile.Probe
 import io.tunnly.tun.nativebridge.mobile.Profile
+import io.tunnly.tun.nativebridge.mobile.Replacement
 import io.tunnly.tun.nativebridge.mobile.Session
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.InetAddress
@@ -31,6 +33,14 @@ data class TunnelNetworkPlan(
     val searchDomains: List<String>,
     val mtu: Int,
 ) {
+    internal fun encode(): String = JSONObject()
+        .put("addresses", JSONArray(addresses))
+        .put("routes", JSONArray(routes))
+        .put("dns", JSONArray(dns))
+        .put("searchDomains", JSONArray(searchDomains))
+        .put("mtu", mtu)
+        .toString()
+
     internal companion object {
         fun decode(raw: String): TunnelNetworkPlan {
             val json = JSONObject(raw)
@@ -68,7 +78,7 @@ enum class TunnelPhase(internal val wireName: String) {
 enum class TunnelErrorCode {
     CONFIG_INVALID, ENGINE_START_FAILED, PACKET_IO_FAILED, UNSUPPORTED, UNDERLAY_FAILED,
     BUSY, STOPPED, STOP_UNCONFIRMED, NETWORK_UNAVAILABLE, TIMEOUT, CANCELLED,
-    PROBE_FAILED, NO_AVAILABLE_CANDIDATE, BRIDGE_FAILURE;
+    PROBE_FAILED, NO_AVAILABLE_CANDIDATE, NETWORK_PLAN_CHANGE_REQUIRED, BRIDGE_FAILURE;
 
     internal companion object {
         fun decode(raw: String?): TunnelErrorCode = entries.firstOrNull { it.name == raw } ?: BRIDGE_FAILURE
@@ -83,6 +93,15 @@ private inline fun <T> nativeCall(block: () -> T): T = try {
     throw TunnelException(TunnelErrorCode.decode(error.message))
 }
 
+/** Core packet boundary counts, not confirmation of delivery to a remote endpoint. */
+data class TunnelTraffic(
+    val fromTunPackets: Long,
+    val fromTunBytes: Long,
+    val toTunPackets: Long,
+    val toTunBytes: Long,
+    val queueDrops: Long,
+)
+
 data class TunnelState(
     val phase: TunnelPhase,
     val errorCode: TunnelErrorCode?,
@@ -90,6 +109,8 @@ data class TunnelState(
     val engineGeneration: Long,
     val selectedOutbound: String?,
     val autoStatus: String?,
+    val replacingProfile: Boolean,
+    val traffic: TunnelTraffic,
 )
 
 class TunnelSession internal constructor(private val native: Session) {
@@ -97,6 +118,7 @@ class TunnelSession internal constructor(private val native: Session) {
     fun state(): TunnelState = nativeCall {
         val json = JSONObject(native.state())
         val status = json.getString("status")
+        val traffic = json.getJSONObject("traffic")
         TunnelState(
             phase = TunnelPhase.entries.first { it.wireName == status },
             errorCode = json.optString("error").takeIf { it.isNotEmpty() }?.let { TunnelErrorCode.decode(it) },
@@ -104,7 +126,24 @@ class TunnelSession internal constructor(private val native: Session) {
             engineGeneration = json.getLong("engineGeneration"),
             selectedOutbound = json.optString("selectedOutbound").ifEmpty { null },
             autoStatus = json.optString("autoStatus").ifEmpty { null },
+            replacingProfile = json.getBoolean("replacingProfile"),
+            traffic = TunnelTraffic(
+                fromTunPackets = traffic.getLong("fromTunPackets"),
+                fromTunBytes = traffic.getLong("fromTunBytes"),
+                toTunPackets = traffic.getLong("toTunPackets"),
+                toTunBytes = traffic.getLong("toTunBytes"),
+                queueDrops = traffic.getLong("queueDrops"),
+            ),
         )
+    }
+
+    /** Changes engines on the current TUN. Plans must describe the actual installed and proposed settings. */
+    fun replaceProfile(
+        profile: TunnelProfile,
+        installedPlan: TunnelNetworkPlan,
+        desiredPlan: TunnelNetworkPlan,
+    ): ProfileReplacement = nativeCall {
+        ProfileReplacement(native.replaceProfile(profile.native, installedPlan.encode(), desiredPlan.encode()))
     }
 
     /** Pass null when no physical network is available. Epochs must increase. */
@@ -123,6 +162,33 @@ class TunnelSession internal constructor(private val native: Session) {
 
     /** Blocks until native shutdown is confirmed or the deadline expires. Call off the main thread. */
     fun stop(timeoutMs: Long = 5_000) { nativeCall { native.stop(timeoutMs) } }
+}
+
+enum class ProfileReplacementOutcome(internal val wireName: String) {
+    COMMITTED("committed"), ROLLED_BACK("rolledBack"), ROLLBACK_FAILED("rollbackFailed"),
+    CANCELLED("cancelled"), STOP_UNCONFIRMED("stopUnconfirmed"),
+}
+
+data class ProfileReplacementResult(
+    val outcome: ProfileReplacementOutcome,
+    val candidateError: TunnelErrorCode?,
+    val error: TunnelErrorCode?,
+    val networkEpoch: Long,
+    val engineGeneration: Long,
+)
+
+class ProfileReplacement internal constructor(private val native: Replacement) {
+    /** Call off the main and lifecycle threads. TIMEOUT stops only this wait, not the operation. */
+    fun awaitResult(timeoutMs: Long = 5_000): ProfileReplacementResult = nativeCall {
+        val result = native.awaitResult(timeoutMs)
+        ProfileReplacementResult(
+            outcome = ProfileReplacementOutcome.entries.first { it.wireName == result.outcome },
+            candidateError = result.candidateError.ifEmpty { null }?.let { TunnelErrorCode.decode(it) },
+            error = result.errorCode.ifEmpty { null }?.let { TunnelErrorCode.decode(it) },
+            networkEpoch = result.networkEpoch,
+            engineGeneration = result.engineGeneration,
+        )
+    }
 }
 
 class LatencyProbe internal constructor(private val native: Probe) {
