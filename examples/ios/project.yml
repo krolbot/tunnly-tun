@@ -24,6 +24,11 @@ targets:
     dependencies:
       - target: TunnelExtension
         embed: true
+      # The extension links via SwiftPM; iOS requires the framework in the app bundle.
+      - framework: TunnlyTunApple.framework
+        implicit: true
+        link: false
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.tunnlytun.host
@@ -42,16 +47,12 @@ targets:
     dependencies:
       - package: TunnlyTunApple
         product: TunnlyTunApple
-      # SwiftPM links the selected XCFramework slice. Embed its actual build product.
-      - framework: TunnlyTunApple.framework
-        implicit: true
-        link: false
-        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(TUNNEL_EXTENSION_BUNDLE_IDENTIFIER)
         INFOPLIST_FILE: TunnelExtension/Info.plist
         CODE_SIGN_ENTITLEMENTS: TunnelExtension/TunnelExtension.entitlements
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../../Frameworks"
 packages:
   TunnlyTunApple:
     path: Frameworks

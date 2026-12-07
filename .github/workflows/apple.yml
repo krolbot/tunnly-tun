@@ -31,8 +31,10 @@ jobs:
           xcodebuild -project TunnlyTunHost.xcodeproj -scheme Host -configuration Release -sdk iphoneos -archivePath "$RUNNER_TEMP/TunnlyTunHost.xcarchive" archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
           apps=("$RUNNER_TEMP/TunnlyTunHost.xcarchive"/Products/Applications/*.app)
           extensions=("${apps[0]}"/PlugIns/*.appex)
-          test -f "${apps[0]}/Frameworks/TunnlyTunApple.framework/TunnlyTunApple" ||
-            test -f "${extensions[0]}/Frameworks/TunnlyTunApple.framework/TunnlyTunApple"
+          test -f "${apps[0]}/Frameworks/TunnlyTunApple.framework/TunnlyTunApple"
+          test ! -e "${extensions[0]}/Frameworks/TunnlyTunApple.framework"
+          xcrun otool -L "${extensions[0]}/TunnelExtension" | grep -F '@rpath/TunnlyTunApple.framework/TunnlyTunApple'
+          xcrun otool -l "${extensions[0]}/TunnelExtension" | grep -F 'path @executable_path/../../Frameworks'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: apple-sdk-${{ github.sha }}
