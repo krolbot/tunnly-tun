@@ -49,6 +49,9 @@ func TestManagedNativeProfileTrafficAndRestart(t *testing.T) {
 				t.Cleanup(func() { _ = runtime.Close() })
 				assertManagedTCP(t, host, runtime)
 				assertManagedDNS(t, host, packets)
+				if previous == nil {
+					assertManagedProbeCancellation(t, host, runtime)
+				}
 				if underlay.lookups.Load() == 0 {
 					t.Fatal("gateway lookup did not use this runtime's underlay")
 				}
@@ -99,33 +102,52 @@ func nativeManagedProfile(t *testing.T, host netip.Addr, network, settings, serv
 
 func assertManagedTCP(t *testing.T, host netip.Addr, runtime *Runtime) {
 	t.Helper()
+	conn, closeConn := openManagedTCP(t, host, runtime)
+	defer closeConn()
+	assertManagedTCPEcho(t, conn)
+}
+
+func openManagedTCP(t *testing.T, host netip.Addr, runtime *Runtime) (net.Conn, func()) {
+	t.Helper()
 	listener, err := net.Listen("tcp4", net.JoinHostPort(host.String(), "0"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	t.Cleanup(func() { _ = listener.Close() })
 	go func() {
 		c, err := listener.Accept()
 		if err == nil {
 			defer c.Close()
-			_ = c.SetDeadline(time.Now().Add(4 * time.Second))
+			_ = c.SetDeadline(time.Now().Add(8 * time.Second))
 			var b [4]byte
-			if _, err := io.ReadFull(c, b[:]); err == nil && string(b[:]) == "ping" {
-				_, _ = io.WriteString(c, "pong")
+			for {
+				if _, err := io.ReadFull(c, b[:]); err != nil || string(b[:]) != "ping" {
+					return
+				}
+				if _, err := io.WriteString(c, "pong"); err != nil {
+					return
+				}
 			}
 		}
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	t.Cleanup(cancel)
 	ctx, release := runtime.requestContext(ctx)
-	defer release()
+	t.Cleanup(release)
 	c, err := core.Dial(session.SetForcedOutboundTagToContext(ctx, "protected"), runtime.instance, xnet.TCPDestination(xnet.IPAddress(host.AsSlice()), xnet.Port(listener.Addr().(*net.TCPAddr).Port)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
-	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
-	defer stop()
+	context.AfterFunc(ctx, func() { _ = c.Close() })
+	return c, func() {
+		_ = c.Close()
+		release()
+		cancel()
+	}
+}
+
+func assertManagedTCPEcho(t *testing.T, c net.Conn) {
+	t.Helper()
 	if _, err := io.WriteString(c, "ping"); err != nil {
 		t.Fatal(err)
 	}
@@ -133,6 +155,56 @@ func assertManagedTCP(t *testing.T, host netip.Addr, runtime *Runtime) {
 	if _, err := io.ReadFull(c, response[:]); err != nil || string(response[:]) != "pong" {
 		t.Fatalf("VLESS TCP response = %q, err=%v", response, err)
 	}
+}
+
+func assertManagedProbeCancellation(t *testing.T, host netip.Addr, runtime *Runtime) {
+	t.Helper()
+	live, closeLive := openManagedTCP(t, host, runtime)
+	defer closeLive()
+	assertManagedTCPEcho(t, live)
+	listener, err := net.ListenTCP("tcp4", net.TCPAddrFromAddrPort(netip.AddrPortFrom(host, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	if err := listener.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := runtime.Probe(ctx, "protected", "https://"+listener.Addr().String()+"/hold", 204)
+		result <- err
+	}()
+	peer, err := listener.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	if err := peer.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	// Receive the TLS record header without answering, leaving the probe
+	// blocked on a real tunneled connection rather than on a fake dialer.
+	var header [5]byte
+	if _, err := io.ReadFull(peer, header[:]); err != nil || header[0] != 22 {
+		t.Fatalf("no TLS handshake at the tunneled peer: %v", err)
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, engine.ErrCancelled) {
+			t.Fatalf("probe cancellation returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("probe was still blocked after cancellation")
+	}
+	if _, err := io.Copy(io.Discard, peer); err != nil {
+		t.Fatalf("probe did not close the peer's read side: %v", err)
+	}
+	assertManagedTCPEcho(t, live)
 }
 
 func assertManagedDNS(t *testing.T, host netip.Addr, packets *packetTestPort) {
