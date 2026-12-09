@@ -8,6 +8,7 @@ settings:
     IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     SWIFT_VERSION: "5.0"
     APP_GROUP_IDENTIFIER: group.com.example.tunnlytun.host
+    KEYCHAIN_ACCESS_GROUP_IDENTIFIER: com.example.tunnlytun.shared
     TUNNEL_EXTENSION_BUNDLE_IDENTIFIER: com.example.tunnlytun.host.tunnel
     CODE_SIGN_STYLE: Automatic
 targets:

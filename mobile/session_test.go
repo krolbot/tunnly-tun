@@ -82,11 +82,62 @@ func TestNetworkEpochDiscardsLateGatewayDNS(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		close(finishOld)
 		waitState(t, s, "running")
+		close(finishOld)
 		synctest.Wait()
 		if len(addresses) != 1 || addresses[0] != "192.0.2.2" || stops.Load() != 0 {
 			t.Fatalf("old or repeated DNS result used: addresses=%v stops=%d", addresses, stops.Load())
+		}
+	})
+}
+
+func TestStopDoesNotWaitForGatewayResolver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		defer close(release)
+		p := &Profile{start: func(ctx context.Context, _ engine.Port, u engine.Underlay, _ int) (engine.Runtime, error) {
+			_, err := u.Resolve(ctx, "gateway.test")
+			return nil, err
+		}}
+		pipe, _ := NewPacketPipe(1500)
+		defer pipe.Close()
+		s, err := Start(p, pipe, resolverLink{resolve: func(string) string {
+			close(entered)
+			<-release
+			return "192.0.2.1"
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-entered
+		if err := s.Stop(100); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestRetriesTemporaryPacketPortAcquisition(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var opens, stops atomic.Int32
+		pipe, _ := NewPacketPipe(1500)
+		defer pipe.Close()
+		p := &Profile{start: func(context.Context, engine.Port, engine.Underlay, int) (engine.Runtime, error) {
+			return testRuntime{&stops}, nil
+		}}
+		s, err := start(p, 1500, testLink{}, func() (engine.Port, error) {
+			if opens.Add(1) == 1 {
+				return nil, engine.ErrStart
+			}
+			return pipe.open()
+		}, func() {}, pipe.claim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Stop(1000)
+		waitState(t, s, "recovering")
+		waitState(t, s, "running")
+		if opens.Load() != 2 || pipe.Generation() != 1 {
+			t.Fatalf("opens=%d pipe generation=%d", opens.Load(), pipe.Generation())
 		}
 	})
 }

@@ -20,7 +20,7 @@ xcodegen generate
 open TunnlyTunHost.xcodeproj
 ```
 
-Set a real development team, app-group identifier, host bundle ID, and matching extension bundle ID in `project.yml`. The Apple Network Extension entitlement must be enabled for that App ID.
+Set a real development team, app-group identifier, keychain access group, host bundle ID, and matching extension bundle ID in `project.yml`. Authorize the same keychain access group for both targets, and enable the Apple Network Extension entitlement for the extension App ID.
 
 For an unsigned CI archive after the copy and generation steps above, run from `examples/ios`:
 
@@ -34,7 +34,7 @@ xcodebuild -project TunnlyTunHost.xcodeproj -scheme Host -configuration Release 
 
 During startup, the provider waits for a usable physical path within the existing 15-second deadline rather than rejecting the first offline snapshot.
 
-The provider uses ordinary sockets in the Network Extension process for tunnel transport. For a first-hop gateway hostname, the sample calls `DNSServiceGetAddrInfo` scoped to the interface index of a single identifiable Wi-Fi, Ethernet, or cellular path. It asks for the IP families the path supports and waits up to two seconds. Use a fully qualified unicast DNS name (ASCII or Punycode), or a literal IPv4/IPv6 address. If the physical interface is ambiguous or the lookup returns no usable addresses, startup or the outbound dial fails with `UNDERLAY_FAILED` rather than querying the tunnel DNS or an unscoped resolver. `NWPathMonitor` does not expose a distinct DNS-server-list change event; the example does not restart the engine on a DNS-only change that leaves the path snapshot unchanged.
+The provider uses ordinary sockets in the Network Extension process for tunnel transport. For a first-hop gateway hostname, the sample calls `DNSServiceGetAddrInfo` scoped to the interface index of a single identifiable Wi-Fi, Ethernet, or cellular path. It asks for the IP families the path supports and waits up to two seconds. Use a fully qualified unicast DNS name (ASCII or Punycode), or a literal IPv4/IPv6 address. If the physical interface is ambiguous or the lookup returns no usable addresses, startup or the outbound dial fails with `UNDERLAY_FAILED` rather than querying the tunnel DNS or an unscoped resolver. `NWPathMonitor` has no public DNS-server-list event, so the sample re-resolves up to four gateway hostnames actually used by the current engine every minute. A successful changed answer creates a new network epoch and restarts on the existing tunnel; unchanged answers and failed refreshes do nothing.
 
 ## Import format
 
@@ -58,4 +58,4 @@ Import a JSON file such as:
 
 `PacketFlowAdapter` keeps exactly one outstanding `readPackets` request. On stop/restart it fences input by `PacketPipe.Generation`, drops a late prior callback before issuing the next read, and treats `writePackets == false` as a terminal packet-flow failure.
 
-For the same Xray probe and automatic selection checks as in the [Android example](../android/README.md), import a profile with optional `diagnostics` (`url`, `expectedStatus`, `tag`, `balancer`), then connect or reconnect before using the controls. The app sends commands to the extension over `NETunnelProviderSession`; the extension calls the public Swift SDK on the running session. Use **Read tunnel state** to compare engine generations and **Cancel measurement** to stop a pending probe without disabling automatic selection.
+For the same Xray probe and automatic selection checks as in the [Android example](../android/README.md), import a profile with optional `diagnostics` (`url`, `expectedStatus`, `tag`, `balancer`), then connect or reconnect before using the controls. While connected, importing a profile sends it to the extension over `NETunnelProviderSession` and uses `replaceProfile` on the existing tunnel. The replacement is saved only after it commits; an incompatible plan, rollback, or failed protected-storage write leaves the prior imported profile intact. When disconnected, importing saves it for the next connection. The extension calls the public Swift SDK on the running session. Use **Read tunnel state** to compare engine generations and **Cancel measurement** to stop a pending probe without disabling automatic selection.

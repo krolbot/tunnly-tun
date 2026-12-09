@@ -6,6 +6,8 @@
     <string>Tunnly Tunnel Host</string>
     <key>TUNNLY_APP_GROUP</key>
     <string>$(APP_GROUP_IDENTIFIER)</string>
+    <key>TUNNLY_KEYCHAIN_ACCESS_GROUP</key>
+    <string>$(AppIdentifierPrefix)$(KEYCHAIN_ACCESS_GROUP_IDENTIFIER)</string>
     <key>TUNNLY_TUNNEL_EXTENSION_BUNDLE_IDENTIFIER</key>
     <string>$(TUNNEL_EXTENSION_BUNDLE_IDENTIFIER)</string>
 </dict>

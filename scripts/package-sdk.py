@@ -15,7 +15,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {"android": ("arm64", "amd64"), "ios": ("arm64", "amd64")}
-ANDROID_COORDINATE = "io.tunnly.tun:tunnly-tun-android:1.0.0"
+ANDROID_ARTIFACT = "io.tunnly.tun:tunnly-tun-android"
 
 
 def command(*args, env=None):
@@ -171,7 +171,9 @@ def main():
             for file in notice_files:
                 write_file(file, "licenses/" + key + "/" + file.relative_to(directory).as_posix())
         if platform == "android":
-            group, artifact_id, version = ANDROID_COORDINATE.split(":")
+            group, artifact_id = ANDROID_ARTIFACT.split(":")
+            version = f"0.0.0-dev.{inventory['sourceCommit']}"
+            inventory["mavenCoordinate"] = f"{ANDROID_ARTIFACT}:{version}"
             repository = f"maven/{group.replace('.', '/')}/{artifact_id}/{version}"
             write_file(artifact, f"{repository}/{artifact_id}-{version}.aar")
             pom = f'''<?xml version="1.0" encoding="UTF-8"?>

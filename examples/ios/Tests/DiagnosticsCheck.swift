@@ -19,5 +19,10 @@ struct DiagnosticsCheck {
         precondition(DiagnosticCommand(message: Data("restart".utf8)) == nil)
         precondition(DiagnosticCommand(message: Data([0xff])) == nil)
         precondition(DiagnosticCommand(message: Data(repeating: 0x61, count: 17)) == nil)
+        let replacement = try ProviderCommand.replace(config).encoded()
+        guard case .replace(let decoded)? = ProviderCommand(message: replacement) else {
+            preconditionFailure("replacement command did not decode")
+        }
+        precondition(decoded.raw == config.raw && decoded.interfacePlan?.mtu == config.interfacePlan?.mtu)
     }
 }

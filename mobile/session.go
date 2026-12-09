@@ -66,7 +66,8 @@ func (p *Profile) NetworkPlanJSON() string {
 	return string(b)
 }
 
-// Link is an immutable view of one physical network. Return newline-separated IPs from Resolve.
+// Link is an immutable view of one physical network. Resolve must be safe to
+// call concurrently and bound its own work; it returns newline-separated IPs.
 type Link interface {
 	Protect(fd int) bool
 	Resolve(host string) string
@@ -91,11 +92,41 @@ func (u underlay) Protect(fd int) error {
 	}
 	return nil
 }
+
+// A foreign synchronous callback cannot be interrupted. Keep its slot until
+// it returns, even if the request or the owning session has already ended.
+var gatewayLookups = make(chan struct{}, 16)
+
 func (u underlay) Resolve(ctx context.Context, host string) ([]netip.Addr, error) {
 	if ctx.Err() != nil || u.ctx.Err() != nil {
 		return nil, engine.ErrNoNetwork
 	}
-	raw := u.link.Resolve(host)
+	select {
+	case gatewayLookups <- struct{}{}:
+	default:
+		u.failed()
+		return nil, engine.ErrUnderlay
+	}
+	result := make(chan string, 1)
+	go func(link Link) {
+		defer func() { <-gatewayLookups }()
+		if ctx.Err() == nil && u.ctx.Err() == nil {
+			result <- link.Resolve(host)
+		}
+	}(u.link)
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	var raw string
+	select {
+	case <-ctx.Done():
+		return nil, engine.ErrNoNetwork
+	case <-u.ctx.Done():
+		return nil, engine.ErrNoNetwork
+	case <-timer.C:
+		u.failed()
+		return nil, engine.ErrUnderlay
+	case raw = <-result:
+	}
 	if ctx.Err() != nil || u.ctx.Err() != nil {
 		return nil, engine.ErrNoNetwork
 	}
@@ -413,7 +444,7 @@ func (s *Session) run() {
 			s.mu.Unlock()
 			continue
 		}
-		if port != nil && retries < maxStartRetries && (errors.Is(err, engine.ErrUnderlay) || errors.Is(err, engine.ErrStart)) {
+		if retries < maxStartRetries && (errors.Is(err, engine.ErrUnderlay) || errors.Is(err, engine.ErrStart)) {
 			delay := (500 * time.Millisecond) << retries
 			retries++
 			s.publishLocked(recovering, err)

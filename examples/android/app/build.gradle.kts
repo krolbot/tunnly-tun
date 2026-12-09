@@ -1,3 +1,5 @@
+import groovy.json.JsonSlurper
+
 plugins {
     id("com.android.application")
 }
@@ -21,5 +23,6 @@ android {
 }
 
 dependencies {
-    implementation("io.tunnly.tun:tunnly-tun-android:1.0.0")
+    val inventory = JsonSlurper().parse(rootProject.file("../../sdk/inventory.json")) as Map<*, *>
+    implementation(requireNotNull(inventory["mavenCoordinate"] as? String) { "Missing Maven coordinate in SDK inventory" })
 }

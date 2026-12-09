@@ -8,7 +8,7 @@ plan := profile.Plan() // Addresses, Routes, DNS, SearchDomains, MTU; never keys
 runtime, err := profile.Start(ctx, port, underlay, plan.MTU)
 ```
 
-`Start` owns the supplied `engine.Port` for that attempt and may close it. `Runtime.Close` closes only the attempt port and its AWG sockets; it does not own the host VPN. Endpoint names are resolved through `engine.Underlay.Resolve`; no system resolver is used. Every UDP socket is protected through `Underlay.Protect` before bind publication. A failure opening or protecting either family closes any socket opened by that attempt, and `Up` is not reached, so no peer keepalive is emitted.
+`Start` owns the supplied `engine.Port` for that attempt and may close it. `Runtime.Close` closes only the attempt port and its AWG sockets; it does not own the host VPN. Endpoint names are resolved through `engine.Underlay.Resolve`; no system resolver is used. Resolved addresses are tried in order, one per handshake retry, until an authenticated response pins the peer endpoint. Every UDP socket is protected through `Underlay.Protect` before bind publication. A failure opening or protecting either family closes any socket opened by that attempt, and `Up` is not reached, so no peer keepalive is emitted.
 
 ## Supported quick-config fields
 

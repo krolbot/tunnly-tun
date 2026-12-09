@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -58,7 +59,7 @@ func TestPreparePlanAndUAPI(t *testing.T) {
 	if plan.MTU != 1400 || strings.Contains(strings.Join(append(plan.Addresses, plan.Routes...), ","), "AQID") {
 		t.Fatal("network plan leaked a key or lost MTU")
 	}
-	uapi, err := profile.uapi(context.Background(), fakeUnderlay{})
+	uapi, _, err := profile.uapi(context.Background(), fakeUnderlay{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,6 +179,62 @@ AllowedIPs = 10.7.0.1/32`, clientPrivate, serverPublic, serverBind.v4.LocalAddr(
 	}
 }
 
+func TestRuntimeFailsOverToSecondResolvedAddress(t *testing.T) {
+	clientPrivate := testKey(1)
+	serverPrivate := testKey(33)
+	clientPublic := testPublicKey(t, clientPrivate)
+	serverPublic := testPublicKey(t, serverPrivate)
+
+	serverPort := newWireTestPort()
+	serverBind := &protectedBind{underlay: fakeUnderlay{}, listen: listenTestAddress(netip.MustParseAddr("127.0.0.2"))}
+	serverTun := &portTUN{port: serverPort, mtu: 1500, events: make(chan tun.Event)}
+	server := device.NewDevice(serverTun, serverBind, &device.Logger{Verbosef: device.DiscardLogf, Errorf: device.DiscardLogf})
+	defer server.Close()
+	if err := server.IpcSet("private_key=" + testKeyHex(t, serverPrivate) + "\npublic_key=" + testKeyHex(t, clientPublic) + "\nallowed_ip=10.7.0.2/32\n\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Up(); err != nil {
+		t.Fatal(err)
+	}
+	serverAddress := serverBind.v4.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	profile, err := Prepare(fmt.Sprintf(`[Interface]
+PrivateKey = %s
+Address = 10.7.0.2/24
+MTU = 1500
+RekeyTimeout = 1
+
+[Peer]
+PublicKey = %s
+Endpoint = gateway.example:%d
+AllowedIPs = 10.7.0.1/32`, clientPrivate, serverPublic, serverAddress.Port()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPort := newWireTestPort()
+	runtime, err := profile.Start(context.Background(), clientPort, addressesUnderlay{netip.MustParseAddr("127.0.0.1"), serverAddress.Addr()}, 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+
+	request := testIPv4Packet(10, 7, 0, 2, 10, 7, 0, 1)
+	clientPort.in <- request
+	select {
+	case <-serverPort.out:
+		t.Fatal("first handshake reached the second address")
+	case <-time.After(500 * time.Millisecond):
+	}
+	if got := waitWirePacket(t, serverPort.out); string(got) != string(request) {
+		t.Fatalf("failover peer received %x, want %x", got, request)
+	}
+	response := testIPv4Packet(10, 7, 0, 1, 10, 7, 0, 2)
+	serverPort.in <- response
+	if got := waitWirePacket(t, clientPort.out); string(got) != string(response) {
+		t.Fatalf("failover client received %x, want %x", got, response)
+	}
+}
+
 func testKey(first byte) string {
 	key := make([]byte, 32)
 	for i := range key {
@@ -255,6 +312,26 @@ type fakeUnderlay struct{}
 func (fakeUnderlay) Protect(int) error { return nil }
 func (fakeUnderlay) Resolve(context.Context, string) ([]netip.Addr, error) {
 	return []netip.Addr{netip.MustParseAddr("203.0.113.10")}, nil
+}
+
+type addressesUnderlay []netip.Addr
+
+func (addressesUnderlay) Protect(int) error { return nil }
+func (u addressesUnderlay) Resolve(context.Context, string) ([]netip.Addr, error) {
+	return u, nil
+}
+
+func listenTestAddress(address netip.Addr) func(string, int) (*net.UDPConn, int, error) {
+	return func(network string, port int) (*net.UDPConn, int, error) {
+		if network == "udp6" {
+			return nil, 0, syscall.EAFNOSUPPORT
+		}
+		socket, err := net.ListenUDP(network, net.UDPAddrFromAddrPort(netip.AddrPortFrom(address, uint16(port))))
+		if err != nil {
+			return nil, 0, err
+		}
+		return socket, socket.LocalAddr().(*net.UDPAddr).Port, nil
+	}
 }
 
 type fakePort struct {

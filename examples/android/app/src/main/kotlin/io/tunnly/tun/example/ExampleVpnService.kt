@@ -19,6 +19,8 @@ import android.os.ResultReceiver
 import io.tunnly.tun.AndroidLink
 import io.tunnly.tun.LatencyProbe
 import io.tunnly.tun.ProfileKind
+import io.tunnly.tun.ProfileReplacementOutcome
+import io.tunnly.tun.ProfileReplacementResult
 import io.tunnly.tun.TunnlyTun
 import io.tunnly.tun.TunnelException
 import io.tunnly.tun.TunnelNetworkPlan
@@ -35,9 +37,11 @@ class ExampleVpnService : VpnService() {
     private var nativeSession: TunnelSession? = null
     private var probe: LatencyProbe? = null
     private var tun: ParcelFileDescriptor? = null
+    private var activePlan: TunnelNetworkPlan? = null
     private var physicalNetwork: Network? = null
     private val availableNetworks = linkedMapOf<Network, LinkProperties>()
     private var epoch = 0L
+    private var profileReplacementPending = false
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = enqueue {
@@ -79,7 +83,7 @@ class ExampleVpnService : VpnService() {
                 val request = ConnectRequest.from(intent)
                 enqueue {
                     when {
-                        request != null -> start(request, startId, intent)
+                        request != null -> startOrReplace(request, startId, intent)
                         else -> {
                             intent.report("CONFIG_INVALID")
                             if (nativeSession == null) finishService(startId)
@@ -125,10 +129,70 @@ class ExampleVpnService : VpnService() {
             val descriptor = establish(plan, network)
             tun = descriptor
             nativeSession = TunnlyTun.start(profile, descriptor, plan.mtu, network?.let { AndroidLink(this, it) })
+            activePlan = plan.effectivePlan
         } catch (error: Exception) {
             if (tryCloseSession { intent.report(it) }) {
                 intent.report((error as? TunnelException)?.code?.name ?: "Could not apply VPN settings.")
                 finishService(startId)
+            }
+        }
+    }
+
+    private fun startOrReplace(request: ConnectRequest, startId: Int, intent: Intent) {
+        if (profileReplacementPending) {
+            intent.report("Profile replacement in progress")
+            return
+        }
+        if (nativeSession == null) {
+            start(request, startId, intent)
+            return
+        }
+        val installedPlan = activePlan ?: run {
+            intent.report("CONFIG_INVALID")
+            return
+        }
+        try {
+            val candidate = TunnlyTun.prepare(request.kind, request.rawProfile, request.assets)
+            val candidatePlan = planFor(request.kind, candidate.networkPlan, request.interfacePlanJson)
+            if (candidatePlan != installedPlan) {
+                intent.report("NETWORK_PLAN_CHANGE_REQUIRED")
+                return
+            }
+            val replacement = requireNotNull(nativeSession).replaceProfile(candidate, installedPlan, candidatePlan)
+            profileReplacementPending = true
+            try {
+                Thread({ awaitReplacement(replacement, intent) }, "tunnly-example-replace").start()
+            } catch (error: Exception) {
+                profileReplacementPending = false
+                throw error
+            }
+        } catch (error: Exception) {
+            intent.report((error as? TunnelException)?.code?.name ?: "Could not replace this profile.")
+        }
+    }
+
+    private fun awaitReplacement(replacement: io.tunnly.tun.ProfileReplacement, intent: Intent) {
+        while (true) {
+            try {
+                val result = replacement.awaitResult()
+                enqueue {
+                    profileReplacementPending = false
+                    intent.report(result.message())
+                }
+                return
+            } catch (error: TunnelException) {
+                if (error.code == io.tunnly.tun.TunnelErrorCode.TIMEOUT) continue
+                enqueue {
+                    profileReplacementPending = false
+                    intent.report(error.code.name)
+                }
+                return
+            } catch (_: Exception) {
+                enqueue {
+                    profileReplacementPending = false
+                    intent.report("BRIDGE_FAILURE")
+                }
+                return
             }
         }
     }
@@ -156,6 +220,7 @@ class ExampleVpnService : VpnService() {
             return false
         }
         nativeSession = null
+        activePlan = null
         tun?.let { descriptor ->
             tun = null
             runCatching { descriptor.close() }
@@ -178,6 +243,10 @@ class ExampleVpnService : VpnService() {
     private fun diagnostics(intent: Intent, startId: Int) {
         val reply: ResultReceiver? = intent.getParcelableExtra(EXTRA_REPLY)
         fun report(message: String) = reply?.send(0, Bundle().apply { putString(EXTRA_RESULT, message) })
+        if (profileReplacementPending && intent.getStringExtra(EXTRA_COMMAND) != Command.STATE.name) {
+            report("Profile replacement in progress")
+            return
+        }
         val session = nativeSession ?: run {
             report("No tunnel session")
             stopSelf(startId)
@@ -238,6 +307,13 @@ class ExampleVpnService : VpnService() {
         plan.searchDomains.forEach(builder::addSearchDomain)
         return checkNotNull(builder.establish()) { "VpnService.Builder rejected the interface" }
     }
+
+    private fun planFor(kind: ProfileKind, profilePlan: TunnelNetworkPlan, interfacePlanJson: String?): TunnelNetworkPlan =
+        if (kind == ProfileKind.AMNEZIA_WG) {
+            VpnPlan.from(profilePlan, defaultMtu = DEFAULT_AWG_MTU).effectivePlan
+        } else {
+            VpnPlan.parse(requireNotNull(interfacePlanJson)).effectivePlan
+        }
 
     private fun selectNetwork(excluding: Network? = null): Network? {
         var fallback: Network? = null
@@ -308,6 +384,7 @@ class ExampleVpnService : VpnService() {
         val dnsServers: List<String>,
         val searchDomains: List<String>,
         val mtu: Int,
+        val effectivePlan: TunnelNetworkPlan,
     ) {
         companion object {
             fun parse(raw: String): VpnPlan {
@@ -339,6 +416,13 @@ class ExampleVpnService : VpnService() {
                     dnsServers = dns,
                     searchDomains = plan.searchDomains,
                     mtu = mtu,
+                    effectivePlan = TunnelNetworkPlan(
+                        addresses = plan.addresses,
+                        routes = plan.routes,
+                        dns = plan.dns,
+                        searchDomains = plan.searchDomains,
+                        mtu = mtu,
+                    ),
                 )
             }
 
@@ -350,6 +434,12 @@ class ExampleVpnService : VpnService() {
     }
 
     internal enum class Command { STATE, START_AUTO, STOP_AUTO, PROBE, CANCEL_PROBE }
+
+    private fun ProfileReplacementResult.message(): String = when (outcome) {
+        ProfileReplacementOutcome.COMMITTED -> "Profile replaced."
+        ProfileReplacementOutcome.ROLLED_BACK -> "Replacement rolled back; current profile kept${candidateError?.let { ": ${it.name}" }.orEmpty()}"
+        else -> listOfNotNull("Replacement $outcome", candidateError?.name, error?.name).joinToString(" · ")
+    }
 
     companion object {
         private const val ACTION_CONNECT = "io.tunnly.tun.example.CONNECT"

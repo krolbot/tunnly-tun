@@ -15,11 +15,12 @@ import (
 )
 
 type protectedBind struct {
-	underlay engine.Underlay
-	mu       sync.Mutex
-	v4, v6   *net.UDPConn
-	closeErr error
-	listen   func(network string, port int) (*net.UDPConn, int, error)
+	underlay   engine.Underlay
+	mu         sync.Mutex
+	v4, v6     *net.UDPConn
+	closeErr   error
+	listen     func(network string, port int) (*net.UDPConn, int, error)
+	candidates map[string][]netip.AddrPort
 }
 
 func (b *protectedBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
@@ -110,7 +111,11 @@ func (b *protectedBind) Send(bufs [][]byte, endpoint conn.Endpoint) error {
 	b.mu.Lock()
 	v4, v6 := b.v4, b.v6
 	b.mu.Unlock()
-	destination := endpoint.DstIP()
+	destination, port := endpoint.DstIP(), endpointPort(endpoint)
+	if endpoint, ok := endpoint.(*failoverEndpoint); ok {
+		address := endpoint.nextDestination()
+		destination, port = address.Addr(), address.Port()
+	}
 	socket := v4
 	if destination.Is6() {
 		socket = v6
@@ -118,7 +123,7 @@ func (b *protectedBind) Send(bufs [][]byte, endpoint conn.Endpoint) error {
 	if socket == nil {
 		return net.ErrClosed
 	}
-	address := net.UDPAddrFromAddrPort(netip.AddrPortFrom(destination, endpointPort(endpoint)))
+	address := net.UDPAddrFromAddrPort(netip.AddrPortFrom(destination, port))
 	for _, packet := range bufs {
 		if _, err := socket.WriteToUDP(packet, address); err != nil {
 			return err
@@ -139,7 +144,10 @@ func endpointPort(endpoint conn.Endpoint) uint16 {
 	return uint16(parsed)
 }
 
-func (*protectedBind) ParseEndpoint(value string) (conn.Endpoint, error) {
+func (b *protectedBind) ParseEndpoint(value string) (conn.Endpoint, error) {
+	if candidates := b.candidates[value]; len(candidates) > 1 {
+		return &failoverEndpoint{candidates: candidates}, nil
+	}
 	endpoint, err := netip.ParseAddrPort(value)
 	if err != nil {
 		return nil, err
@@ -155,5 +163,35 @@ func (e protectedEndpoint) DstToString() string { return e.AddrPort.String() }
 func (e protectedEndpoint) DstToBytes() []byte  { value, _ := e.AddrPort.MarshalBinary(); return value }
 func (e protectedEndpoint) DstIP() netip.Addr   { return e.Addr() }
 func (e protectedEndpoint) SrcIP() netip.Addr   { return netip.Addr{} }
+
+type failoverEndpoint struct {
+	mu         sync.Mutex
+	candidates []netip.AddrPort
+	next       int
+}
+
+func (e *failoverEndpoint) nextDestination() netip.AddrPort {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	destination := e.candidates[e.next]
+	e.next = (e.next + 1) % len(e.candidates)
+	return destination
+}
+
+func (e *failoverEndpoint) destination() netip.AddrPort {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.candidates[e.next]
+}
+
+func (*failoverEndpoint) ClearSrc()             {}
+func (*failoverEndpoint) SrcToString() string   { return "" }
+func (e *failoverEndpoint) DstToString() string { return e.destination().String() }
+func (e *failoverEndpoint) DstToBytes() []byte {
+	value, _ := e.destination().MarshalBinary()
+	return value
+}
+func (e *failoverEndpoint) DstIP() netip.Addr { return e.destination().Addr() }
+func (*failoverEndpoint) SrcIP() netip.Addr   { return netip.Addr{} }
 
 var _ conn.Bind = (*protectedBind)(nil)

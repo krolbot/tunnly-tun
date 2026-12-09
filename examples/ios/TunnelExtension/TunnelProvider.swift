@@ -20,6 +20,8 @@ final class TunnelProvider: NEPacketTunnelProvider {
     private var stopping = false
     private var diagnostics: SampleDiagnostics?
     private var activeProbe: LatencyProbe?
+    private var activePlan: TunnelNetworkPlan?
+    private var replacementID: UUID?
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         lifecycleQueue.async { [weak self] in
@@ -38,6 +40,8 @@ final class TunnelProvider: NEPacketTunnelProvider {
             self.activeProbe?.cancel()
             self.activeProbe = nil
             self.diagnostics = nil
+            self.activePlan = nil
+            self.replacementID = nil
             self.underlay?.stop()
             self.underlay = nil
             self.completePending(ProviderError.cancelled)
@@ -54,10 +58,58 @@ final class TunnelProvider: NEPacketTunnelProvider {
         lifecycleQueue.async { [weak self] in
             let reply: (String) -> Void = { completionHandler?(Data($0.utf8)) }
             guard let self, !self.stopping else { return reply(TunnelCoreError.stopped.rawValue) }
-            guard let command = DiagnosticCommand(message: messageData) else {
+            guard let command = ProviderCommand(message: messageData) else {
                 return reply(TunnelCoreError.invalidConfiguration.rawValue)
             }
-            self.runDiagnostic(command, reply: reply)
+            switch command {
+            case .diagnostic(let command): self.runDiagnostic(command, reply: reply)
+            case .replace(let configuration): self.replaceRunningProfile(configuration, reply: reply)
+            }
+        }
+    }
+
+    private func replaceRunningProfile(_ configuration: ImportedTunnelConfiguration, reply: @escaping (String) -> Void) {
+        do {
+            guard pendingStart == nil, replacementID == nil, let activePlan else { throw TunnelCoreError.busy }
+            let candidate = try prepare(configuration)
+            let replacement = try session.replaceProfile(
+                candidate.profile, installedPlan: activePlan, desiredPlan: candidate.plan
+            )
+            let id = UUID()
+            replacementID = id
+            DispatchQueue.global().async { [weak self] in
+                let result = Result { try Self.awaitReplacement(replacement) }
+                guard let self else { return reply(TunnelCoreError.stopped.rawValue) }
+                self.lifecycleQueue.async {
+                    guard self.replacementID == id else { return reply(TunnelCoreError.stopped.rawValue) }
+                    self.replacementID = nil
+                    switch result {
+                    case .success(let result) where result.outcome == .committed:
+                        self.activePlan = candidate.plan
+                        self.diagnostics = configuration.diagnostics
+                        do {
+                            try ImportedTunnelStore.save(configuration)
+                            reply("Profile replaced.")
+                        } catch {
+                            reply("Profile replaced, but the prior imported profile remains saved.")
+                        }
+                    case .success(let result):
+                        let error = result.candidateError ?? result.error
+                        reply([result.outcome.rawValue, error?.rawValue].compactMap { $0 }.joined(separator: " · "))
+                    case .failure(let error):
+                        reply((error as? TunnelCoreError ?? .bridgeFailure).rawValue)
+                    }
+                }
+            }
+        } catch {
+            reply((error as? TunnelCoreError ?? .bridgeFailure).rawValue)
+        }
+    }
+
+    private static func awaitReplacement(_ replacement: ProfileReplacement) throws -> ProfileReplacementResult {
+        while true {
+            do { return try replacement.wait() }
+            catch TunnelCoreError.timeout { continue }
         }
     }
 
@@ -109,24 +161,7 @@ final class TunnelProvider: NEPacketTunnelProvider {
             guard pendingStart == nil, !session.isStarted else { throw TunnelCoreError.busy }
             stopping = false
             let configuration = try ImportedTunnelStore.load()
-            guard let kind = TunnelProfileKind(rawValue: configuration.kind) else {
-                throw ProviderError.unsupportedProfile
-            }
-            let profile = try TunnelCore.prepare(
-                kind: kind,
-                raw: configuration.raw,
-                assets: configuration.assets ?? ""
-            )
-            let plan: TunnelNetworkPlan
-            if kind == .xray, let hostPlan = configuration.interfacePlan {
-                plan = TunnelNetworkPlan(
-                    addresses: hostPlan.addresses, routes: hostPlan.routes, dns: hostPlan.dns,
-                    searchDomains: hostPlan.searchDomains ?? [], mtu: hostPlan.mtu
-                )
-            } else {
-                plan = profile.networkPlan
-            }
-            let (settings, mtu) = try TunnelSettings.make(from: plan, defaultMTU: kind == .amneziaWG ? 1280 : nil)
+            let prepared = try prepare(configuration)
             diagnostics = configuration.diagnostics
             let pending = PendingStart(completion: completion)
             pendingStart = pending
@@ -137,7 +172,7 @@ final class TunnelProvider: NEPacketTunnelProvider {
                 self.failStart(waitingForNetwork ? ProviderError.noUsableNetwork : ProviderError.startTimeout)
             }
 
-            setTunnelNetworkSettings(settings) { [weak self] error in
+            setTunnelNetworkSettings(prepared.settings) { [weak self] error in
                 self?.lifecycleQueue.async {
                     guard let self, self.pendingStart?.id == id else { return }
                     guard error == nil else {
@@ -149,7 +184,8 @@ final class TunnelProvider: NEPacketTunnelProvider {
                         return
                     }
                     do {
-                        try self.session.start(profile: profile, mtu: mtu, link: nil)
+                        try self.session.start(profile: prepared.profile, mtu: prepared.mtu, link: nil)
+                        self.activePlan = prepared.plan
                     } catch {
                         self.failStart(error)
                         return
@@ -202,6 +238,7 @@ final class TunnelProvider: NEPacketTunnelProvider {
     private func failStart(_ reason: Error) {
         underlay?.stop()
         underlay = nil
+        activePlan = nil
         do {
             try session.stop()
             completePending(reason)
@@ -215,6 +252,31 @@ final class TunnelProvider: NEPacketTunnelProvider {
         self.pendingStart = nil
         if error != nil { diagnostics = nil }
         pendingStart.completion(error)
+    }
+
+    private func prepare(_ configuration: ImportedTunnelConfiguration) throws
+        -> (profile: PreparedTunnelProfile, plan: TunnelNetworkPlan, settings: NEPacketTunnelNetworkSettings, mtu: Int) {
+        guard let kind = TunnelProfileKind(rawValue: configuration.kind) else {
+            throw ProviderError.unsupportedProfile
+        }
+        let profile = try TunnelCore.prepare(kind: kind, raw: configuration.raw, assets: configuration.assets ?? "")
+        let requestedPlan: TunnelNetworkPlan
+        if kind == .xray, let hostPlan = configuration.interfacePlan {
+            requestedPlan = TunnelNetworkPlan(
+                addresses: hostPlan.addresses, routes: hostPlan.routes, dns: hostPlan.dns,
+                searchDomains: hostPlan.searchDomains ?? [], mtu: hostPlan.mtu
+            )
+        } else {
+            requestedPlan = profile.networkPlan
+        }
+        let (settings, mtu) = try TunnelSettings.make(
+            from: requestedPlan, defaultMTU: kind == .amneziaWG ? 1280 : nil
+        )
+        let effectivePlan = TunnelNetworkPlan(
+            addresses: requestedPlan.addresses, routes: requestedPlan.routes, dns: requestedPlan.dns,
+            searchDomains: requestedPlan.searchDomains, mtu: mtu
+        )
+        return (profile, effectivePlan, settings, mtu)
     }
 }
 

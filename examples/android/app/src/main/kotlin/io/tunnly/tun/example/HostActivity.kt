@@ -36,7 +36,7 @@ class HostActivity : Activity() {
             }
             addView(status)
             addView(Button(context).apply {
-                text = "Import and connect"
+                text = "Import, connect, or replace"
                 setOnClickListener {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)

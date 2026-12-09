@@ -13,5 +13,7 @@
     </dict>
     <key>TUNNLY_APP_GROUP</key>
     <string>$(APP_GROUP_IDENTIFIER)</string>
+    <key>TUNNLY_KEYCHAIN_ACCESS_GROUP</key>
+    <string>$(AppIdentifierPrefix)$(KEYCHAIN_ACCESS_GROUP_IDENTIFIER)</string>
 </dict>
 </plist>

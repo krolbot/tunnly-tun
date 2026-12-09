@@ -1,6 +1,6 @@
 # Android host example
 
-Build the [standalone AAR](../../android/README.md), then install the debug sample produced in `app/build/outputs/apk/debug/`. On a phone, open **Tunnly Tun example → Import and connect**, pick the JSON file from Files, and accept Android's VPN prompt. Use **Disconnect** to stop. No service credentials are bundled.
+Build the [standalone AAR](../../android/README.md), then install the debug sample produced in `app/build/outputs/apk/debug/`. On a phone, open **Tunnly Tun example → Import, connect, or replace**, pick the JSON file from Files, and accept Android's VPN prompt. Importing another Xray or AWG profile with the same effective interface plan replaces the engine on the existing VPN interface. A different plan reports `NETWORK_PLAN_CHANGE_REQUIRED` and keeps the current profile. A failed replacement that rolls back also keeps the current profile. Use **Disconnect** to stop. No service credentials are bundled.
 
 The [iOS sample README](../ios/README.md#import-format) describes the shared profile envelope. For Xray, `interfacePlan` is required. AWG uses its profile plan; if `MTU` is omitted, the sample uses 1280 for the system interface and the engine. A route or DNS server whose IP family has no tunnel address is rejected. Do not send profile credentials in `adb` commands or logs.
 

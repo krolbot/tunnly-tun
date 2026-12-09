@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -37,9 +38,12 @@ func (p *Profile) start(ctx context.Context, port engine.Port, underlay engine.U
 		return nil, engine.ErrConfig
 	}
 
-	uapi, err := p.uapi(ctx, underlay)
+	uapi, candidates, err := p.uapi(ctx, underlay)
 	if err != nil {
 		return nil, err
+	}
+	if bind, ok := bind.(*protectedBind); ok {
+		bind.candidates = candidates
 	}
 	adapter := &portTUN{port: port, mtu: mtu, events: make(chan tun.Event)}
 	dev := device.NewDevice(adapter, bind, &device.Logger{Verbosef: device.DiscardLogf, Errorf: device.DiscardLogf})
@@ -66,13 +70,20 @@ func startContextError(err error) error {
 	return engine.ErrStart
 }
 
-func (p *Profile) uapi(ctx context.Context, underlay engine.Underlay) (string, error) {
+func (p *Profile) uapi(ctx context.Context, underlay engine.Underlay) (string, map[string][]netip.AddrPort, error) {
 	lines := append([]string(nil), p.device...)
-	for _, peer := range p.peers {
+	candidates := make(map[string][]netip.AddrPort)
+	for i, peer := range p.peers {
 		host, port, _ := net.SplitHostPort(peer.endpoint)
-		endpoint, err := resolveEndpoint(ctx, underlay, host, port)
+		endpoints, err := resolveEndpoints(ctx, underlay, host, port)
 		if err != nil {
-			return "", fmt.Errorf("%w: %w", engine.ErrUnderlay, err)
+			return "", nil, fmt.Errorf("%w: %w", engine.ErrUnderlay, err)
+		}
+		endpoint := endpoints[0].String()
+		if len(endpoints) > 1 {
+			// ParseEndpoint receives only the UAPI value, not the peer key.
+			endpoint = "resolved-peer-" + strconv.Itoa(i)
+			candidates[endpoint] = endpoints
 		}
 		lines = append(lines, "public_key="+peer.publicKey, "endpoint="+endpoint)
 		for _, field := range peer.fields {
@@ -82,18 +93,42 @@ func (p *Profile) uapi(ctx context.Context, underlay engine.Underlay) (string, e
 			lines = append(lines, "allowed_ip="+route)
 		}
 	}
-	return strings.Join(lines, "\n") + "\n\n", nil
+	return strings.Join(lines, "\n") + "\n\n", candidates, nil
 }
 
-func resolveEndpoint(ctx context.Context, underlay engine.Underlay, host, port string) (string, error) {
+func resolveEndpoints(ctx context.Context, underlay engine.Underlay, host, port string) ([]netip.AddrPort, error) {
 	if addr, err := netip.ParseAddr(host); err == nil {
-		return net.JoinHostPort(addr.String(), port), nil
+		return endpointCandidates([]netip.Addr{addr}, port)
 	}
 	addresses, err := underlay.Resolve(ctx, host)
 	if err != nil || len(addresses) == 0 {
-		return "", errors.New("endpoint resolution failed")
+		return nil, errors.New("endpoint resolution failed")
 	}
-	return net.JoinHostPort(addresses[0].String(), port), nil
+	return endpointCandidates(addresses, port)
+}
+
+func endpointCandidates(addresses []netip.Addr, port string) ([]netip.AddrPort, error) {
+	parsedPort, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return nil, errors.New("endpoint resolution failed")
+	}
+	seen := make(map[netip.Addr]struct{}, len(addresses))
+	candidates := make([]netip.AddrPort, 0, len(addresses))
+	for _, address := range addresses {
+		address = address.Unmap()
+		if !address.IsValid() || address.Zone() != "" {
+			return nil, errors.New("endpoint resolution failed")
+		}
+		if _, ok := seen[address]; ok {
+			continue
+		}
+		seen[address] = struct{}{}
+		candidates = append(candidates, netip.AddrPortFrom(address, uint16(parsedPort)))
+	}
+	if len(candidates) == 0 {
+		return nil, errors.New("endpoint resolution failed")
+	}
+	return candidates, nil
 }
 
 type Runtime struct {

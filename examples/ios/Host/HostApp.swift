@@ -71,9 +71,17 @@ private struct ContentView: View {
                 ImportedTunnelConfiguration.self,
                 from: Data(contentsOf: url)
             )
-            try ImportedTunnelStore.save(configuration)
-            diagnostics = configuration.diagnostics
-            status = "Configuration imported."
+            if let connection, connection.status != .disconnected, connection.status != .invalid {
+                guard connection.status == .connected else {
+                    status = "Wait for the current tunnel operation to finish before importing."
+                    return
+                }
+                replaceRunningProfile(with: configuration)
+            } else {
+                try ImportedTunnelStore.save(configuration)
+                diagnostics = configuration.diagnostics
+                status = "Configuration imported."
+            }
         } catch {
             status = error.localizedDescription
         }
@@ -116,26 +124,49 @@ private struct ContentView: View {
     }
 
     private func send(_ command: DiagnosticCommand) {
+        do {
+            try send(ProviderCommand.diagnostic(command).encoded(), command: command)
+        } catch {
+            updateStatus(error.localizedDescription)
+        }
+    }
+
+    private func replaceRunningProfile(with configuration: ImportedTunnelConfiguration) {
+        do {
+            try send(ProviderCommand.replace(configuration).encoded()) { response in
+                guard response.hasPrefix("Profile replaced") else { return }
+                DispatchQueue.main.async { diagnostics = configuration.diagnostics }
+            }
+        } catch {
+            updateStatus(error.localizedDescription)
+        }
+    }
+
+    private func send(_ message: Data, command: DiagnosticCommand? = nil, onReply: ((String) -> Void)? = nil) throws {
         func show(_ message: String) {
             guard !message.isEmpty else { return }
             DispatchQueue.main.async {
                 switch command {
-                case .probe, .cancelProbe: measurement = message
+                case .some(.probe), .some(.cancelProbe): measurement = message
                 default: status = message
                 }
             }
         }
-        guard let connection else { return show("No tunnel session") }
-        do {
-            try connection.sendProviderMessage(Data(command.rawValue.utf8)) { response in
-                show(response.map { String(decoding: $0, as: UTF8.self) } ?? "No reply from the tunnel")
-            }
-        } catch {
-            show(error.localizedDescription)
+        guard let connection else { throw TunnelMessageError.noSession }
+        try connection.sendProviderMessage(message) { response in
+            let reply = response.map { String(decoding: $0, as: UTF8.self) } ?? "No reply from the tunnel"
+            show(reply)
+            onReply?(reply)
         }
     }
 
     private func updateStatus(_ value: String) {
         DispatchQueue.main.async { status = value }
     }
+}
+
+private enum TunnelMessageError: LocalizedError {
+    case noSession
+
+    var errorDescription: String? { "No tunnel session" }
 }
