@@ -21,7 +21,8 @@ class HostActivity : Activity() {
     private var profile: JSONObject? = null
     private lateinit var status: TextView
     private lateinit var diagnostics: LinearLayout
-    private var requestId = 0
+    private var nextRequestId = 0L
+    private var diagnosticsOwner: DiagnosticsOwner = DiagnosticsOwner.Inactive(Long.MIN_VALUE)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -48,7 +49,8 @@ class HostActivity : Activity() {
                 text = "Disconnect"
                 setOnClickListener {
                     status.text = "Disconnect requested."
-                    ExampleVpnService.disconnect(this@HostActivity, statusReply())
+                    val reply = statusReply()
+                    ExampleVpnService.disconnect(this@HostActivity, reply.receiver, reply.requestId)
                 }
             })
             diagnostics = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
@@ -96,30 +98,60 @@ class HostActivity : Activity() {
             }
             val plan = config.optJSONObject("interfacePlan")
             require(kind != ProfileKind.XRAY || plan != null)
-            showDiagnostics(config.optJSONObject("diagnostics"))
             status.text = "Connection requested."
-            ExampleVpnService.connect(this, kind, config.getString("raw"), config.optString("assets"), plan?.toString(), statusReply())
+            val reply = statusReply(config.optJSONObject("diagnostics"))
+            ExampleVpnService.connect(
+                this,
+                kind,
+                config.getString("raw"),
+                config.optString("assets"),
+                plan?.toString(),
+                reply.receiver,
+                reply.requestId,
+            )
         } catch (_: Exception) {
             profile = null
             status.text = "Could not import or start this profile."
         }
     }
 
-    private fun statusReply(): ResultReceiver {
-        val id = ++requestId
-        return object : ResultReceiver(mainHandler) {
+    private fun statusReply(candidateDiagnostics: JSONObject? = null): StatusReply {
+        val requestId = ++nextRequestId
+        return StatusReply(requestId, object : ResultReceiver(mainHandler) {
             override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
-                if (id != requestId) return
-                status.text = resultData?.getString(ExampleVpnService.EXTRA_RESULT) ?: return
-                if (resultCode == ExampleVpnService.RESULT_DISCONNECTED) diagnostics.removeAllViews()
+                if (isDestroyed) return
+                val message = resultData?.getString(ExampleVpnService.EXTRA_RESULT) ?: return
+                val outcome = ExampleVpnService.ProfileResult.fromResultCode(resultCode)
+                if (requestId == nextRequestId) status.text = message
+                if (outcome == null || resultData.getLong(ExampleVpnService.EXTRA_PROFILE_REQUEST_ID) != requestId) return
+                // A newer rejected command must not hide an older successful commit.
+                if (requestId <= diagnosticsOwner.requestId) return
+                diagnosticsOwner = when (outcome) {
+                    ExampleVpnService.ProfileResult.ACTIVE ->
+                        DiagnosticsOwner.Active(requestId, candidateDiagnostics)
+                    ExampleVpnService.ProfileResult.RETAINED -> diagnosticsOwner
+                    ExampleVpnService.ProfileResult.INACTIVE -> DiagnosticsOwner.Inactive(requestId)
+                }
+                if (outcome != ExampleVpnService.ProfileResult.RETAINED) {
+                    showDiagnostics((diagnosticsOwner as? DiagnosticsOwner.Active)?.config)
+                }
             }
-        }
+        })
+    }
+
+    private data class StatusReply(val requestId: Long, val receiver: ResultReceiver)
+
+    private sealed interface DiagnosticsOwner {
+        val requestId: Long
+
+        data class Active(override val requestId: Long, val config: JSONObject?) : DiagnosticsOwner
+        data class Inactive(override val requestId: Long) : DiagnosticsOwner
     }
 
     private fun showDiagnostics(config: JSONObject?) {
         diagnostics.removeAllViews()
         if (config == null) return
-        val url = config.getString("url")
+        val url = config.optString("url").takeIf { it.isNotBlank() } ?: return
         val expectedStatus = config.optInt("expectedStatus", 204)
         val state = TextView(this)
         val measurement = TextView(this)

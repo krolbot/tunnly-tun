@@ -19,9 +19,19 @@ jobs:
       - run: scripts/build-apple.sh
       - run: |
           set -euo pipefail
+          tests=$(mktemp -d)
+          trap 'rm -rf -- "$tests"' EXIT
+          xcrun --sdk macosx swiftc -parse-as-library -emit-library -emit-module -module-name TunCore \
+            examples/ios/Tests/PacketFlowAdapterTestSupport.swift \
+            -emit-module-path "$tests/TunCore.swiftmodule" -o "$tests/libTunCore.dylib"
+          xcrun --sdk macosx swiftc -I "$tests" -L "$tests" -lTunCore -framework NetworkExtension \
+            apple/Sources/TunnlyTunApple/PacketFlowAdapter.swift \
+            examples/ios/Tests/PacketFlowAdapterCheck.swift \
+            -o "$tests/packet-flow-adapter-check"
+          DYLD_LIBRARY_PATH="$tests" "$tests/packet-flow-adapter-check"
           brew install xcodegen
           consumer=$(mktemp -d)
-          trap 'rm -rf -- "$consumer"' EXIT
+          trap 'rm -rf -- "$tests" "$consumer"' EXIT
           git archive HEAD examples/ios | tar -xf - -C "$consumer"
           unzip -oq dist/TunnlyTunApple.zip Package.swift 'TunnlyTunApple.xcframework/*' -d "$consumer/examples/ios/Frameworks"
           cd "$consumer/examples/ios"

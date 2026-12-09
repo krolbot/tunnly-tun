@@ -93,7 +93,7 @@ class ExampleVpnService : VpnService() {
             }
             ACTION_STOP -> enqueue {
                 if (tryCloseSession { intent.report(it) }) {
-                    intent.report("Disconnected.", RESULT_DISCONNECTED)
+                    intent.reportProfile("Disconnected.", ProfileResult.INACTIVE)
                     finishService(startId)
                 }
             }
@@ -130,9 +130,13 @@ class ExampleVpnService : VpnService() {
             tun = descriptor
             nativeSession = TunnlyTun.start(profile, descriptor, plan.mtu, network?.let { AndroidLink(this, it) })
             activePlan = plan.effectivePlan
+            intent.reportProfile("Profile accepted.", ProfileResult.ACTIVE)
         } catch (error: Exception) {
             if (tryCloseSession { intent.report(it) }) {
-                intent.report((error as? TunnelException)?.code?.name ?: "Could not apply VPN settings.")
+                intent.reportProfile(
+                    (error as? TunnelException)?.code?.name ?: "Could not apply VPN settings.",
+                    ProfileResult.INACTIVE,
+                )
                 finishService(startId)
             }
         }
@@ -140,7 +144,7 @@ class ExampleVpnService : VpnService() {
 
     private fun startOrReplace(request: ConnectRequest, startId: Int, intent: Intent) {
         if (profileReplacementPending) {
-            intent.report("Profile replacement in progress")
+            intent.reportProfile("Profile replacement in progress", ProfileResult.RETAINED)
             return
         }
         if (nativeSession == null) {
@@ -148,49 +152,69 @@ class ExampleVpnService : VpnService() {
             return
         }
         val installedPlan = activePlan ?: run {
-            intent.report("CONFIG_INVALID")
+            intent.reportProfile("CONFIG_INVALID", ProfileResult.RETAINED)
             return
         }
         try {
             val candidate = TunnlyTun.prepare(request.kind, request.rawProfile, request.assets)
             val candidatePlan = planFor(request.kind, candidate.networkPlan, request.interfacePlanJson)
             if (candidatePlan != installedPlan) {
-                intent.report("NETWORK_PLAN_CHANGE_REQUIRED")
+                intent.reportProfile("NETWORK_PLAN_CHANGE_REQUIRED", ProfileResult.RETAINED)
                 return
             }
-            val replacement = requireNotNull(nativeSession).replaceProfile(candidate, installedPlan, candidatePlan)
+            val session = requireNotNull(nativeSession)
+            val replacement = session.replaceProfile(candidate, installedPlan, candidatePlan)
             profileReplacementPending = true
             try {
-                Thread({ awaitReplacement(replacement, intent) }, "tunnly-example-replace").start()
+                Thread({ awaitReplacement(replacement, session, intent) }, "tunnly-example-replace").start()
             } catch (error: Exception) {
                 profileReplacementPending = false
                 throw error
             }
         } catch (error: Exception) {
-            intent.report((error as? TunnelException)?.code?.name ?: "Could not replace this profile.")
+            intent.reportProfile(
+                (error as? TunnelException)?.code?.name ?: "Could not replace this profile.",
+                ProfileResult.RETAINED,
+            )
         }
     }
 
-    private fun awaitReplacement(replacement: io.tunnly.tun.ProfileReplacement, intent: Intent) {
+    private fun awaitReplacement(
+        replacement: io.tunnly.tun.ProfileReplacement,
+        session: TunnelSession,
+        intent: Intent,
+    ) {
         while (true) {
             try {
                 val result = replacement.awaitResult()
                 enqueue {
+                    if (nativeSession !== session) return@enqueue
                     profileReplacementPending = false
-                    intent.report(result.message())
+                    when (result.outcome) {
+                        ProfileReplacementOutcome.COMMITTED -> {
+                            intent.reportProfile(result.message(), ProfileResult.ACTIVE)
+                        }
+                        ProfileReplacementOutcome.ROLLED_BACK ->
+                            intent.reportProfile(result.message(), ProfileResult.RETAINED)
+                        else -> {
+                            intent.reportProfile(result.message(), ProfileResult.INACTIVE)
+                        }
+                    }
                 }
                 return
             } catch (error: TunnelException) {
                 if (error.code == io.tunnly.tun.TunnelErrorCode.TIMEOUT) continue
                 enqueue {
+                    if (nativeSession !== session) return@enqueue
                     profileReplacementPending = false
-                    intent.report(error.code.name)
+                    intent.reportProfile(error.code.name, ProfileResult.RETAINED)
                 }
                 return
             } catch (_: Exception) {
                 enqueue {
+                    if (nativeSession !== session) return@enqueue
                     profileReplacementPending = false
-                    intent.report("BRIDGE_FAILURE")
+                    intent.reportProfile("BRIDGE_FAILURE", ProfileResult.RETAINED)
                 }
                 return
             }
@@ -221,6 +245,7 @@ class ExampleVpnService : VpnService() {
         }
         nativeSession = null
         activePlan = null
+        profileReplacementPending = false
         tun?.let { descriptor ->
             tun = null
             runCatching { descriptor.close() }
@@ -237,6 +262,15 @@ class ExampleVpnService : VpnService() {
     private fun Intent.report(message: String, resultCode: Int = 0) {
         getParcelableExtra<ResultReceiver>(EXTRA_REPLY)
             ?.send(resultCode, Bundle().apply { putString(EXTRA_RESULT, message) })
+    }
+
+    @Suppress("DEPRECATION") // API 31 and 32 use the original Parcelable accessor.
+    private fun Intent.reportProfile(message: String, outcome: ProfileResult) {
+        getParcelableExtra<ResultReceiver>(EXTRA_REPLY)
+            ?.send(outcome.resultCode, Bundle().apply {
+                putString(EXTRA_RESULT, message)
+                putLong(EXTRA_PROFILE_REQUEST_ID, this@reportProfile.getLongExtra(EXTRA_PROFILE_REQUEST_ID, 0L))
+            })
     }
 
     @Suppress("DEPRECATION") // API 31 and 32 use the original Parcelable accessor.
@@ -435,6 +469,14 @@ class ExampleVpnService : VpnService() {
 
     internal enum class Command { STATE, START_AUTO, STOP_AUTO, PROBE, CANCEL_PROBE }
 
+    internal enum class ProfileResult(val resultCode: Int) {
+        ACTIVE(2), RETAINED(3), INACTIVE(4);
+
+        companion object {
+            fun fromResultCode(resultCode: Int): ProfileResult? = entries.firstOrNull { it.resultCode == resultCode }
+        }
+    }
+
     private fun ProfileReplacementResult.message(): String = when (outcome) {
         ProfileReplacementOutcome.COMMITTED -> "Profile replaced."
         ProfileReplacementOutcome.ROLLED_BACK -> "Replacement rolled back; current profile kept${candidateError?.let { ": ${it.name}" }.orEmpty()}"
@@ -455,7 +497,7 @@ class ExampleVpnService : VpnService() {
         private const val EXTRA_INTERFACE_PLAN = "interfacePlan"
         private const val EXTRA_REPLY = "reply"
         internal const val EXTRA_RESULT = "result"
-        internal const val RESULT_DISCONNECTED = 1
+        internal const val EXTRA_PROFILE_REQUEST_ID = "profileRequestId"
         private const val EXTRA_COMMAND = "command"
         private const val EXTRA_URL = "url"
         private const val EXTRA_NAME = "name"
@@ -468,6 +510,7 @@ class ExampleVpnService : VpnService() {
             assets: String = "",
             interfacePlanJson: String? = null,
             reply: ResultReceiver? = null,
+            requestId: Long = 0L,
         ) {
             val intent = Intent(context, ExampleVpnService::class.java).apply {
                 action = ACTION_CONNECT
@@ -476,14 +519,16 @@ class ExampleVpnService : VpnService() {
                 putExtra(EXTRA_ASSETS, assets)
                 putExtra(EXTRA_INTERFACE_PLAN, interfacePlanJson)
                 putExtra(EXTRA_REPLY, reply)
+                putExtra(EXTRA_PROFILE_REQUEST_ID, requestId)
             }
             context.startForegroundService(intent)
         }
 
-        fun disconnect(context: Context, reply: ResultReceiver) {
+        fun disconnect(context: Context, reply: ResultReceiver, requestId: Long = 0L) {
             context.startService(Intent(context, ExampleVpnService::class.java).apply {
                 action = ACTION_STOP
                 putExtra(EXTRA_REPLY, reply)
+                putExtra(EXTRA_PROFILE_REQUEST_ID, requestId)
             })
         }
 
