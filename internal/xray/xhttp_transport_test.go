@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: Apache-2.0
+package xray
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"io"
+	"net"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/krolbot/tunnly-tun/internal/engine"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/testing/servers/tcp"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/splithttp"
+	"github.com/xtls/xray-core/transport/internet/stat"
+	xraytls "github.com/xtls/xray-core/transport/internet/tls"
+)
+
+func TestXHTTPTransportTLSH2Modes(t *testing.T) {
+	certificate, _ := cert.MustGenerate(nil, cert.CommonName("xhttp.test"), cert.DNSNames("xhttp.test"))
+	certPEM, keyPEM := certificate.ToPEM()
+	port := tcp.PickPort()
+	listener, err := splithttp.ListenXH(context.Background(), xnet.LocalHostIP, port, &internet.MemoryStreamConfig{
+		ProtocolName: "splithttp",
+		ProtocolSettings: &splithttp.Config{
+			Host: "xhttp.test", Path: "/xhttp", Mode: "auto",
+		},
+		SecurityType: "tls",
+		SecuritySettings: &xraytls.Config{
+			Certificate:      []*xraytls.Certificate{{Certificate: certPEM, Key: keyPEM, OneTimeLoading: true}},
+			NextProtocol:     []string{"h2"},
+			RejectUnknownSni: true,
+		},
+	}, func(conn stat.Connection) {
+		go func() {
+			defer conn.Close()
+			buffer := make([]byte, 256)
+			for {
+				n, err := conn.Read(buffer)
+				if n > 0 {
+					if _, writeErr := conn.Write(append([]byte("reply:"), buffer[:n]...)); writeErr != nil {
+						return
+					}
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	roots := x509.NewCertPool()
+	parsed, err := x509.ParseCertificate(certificate.Certificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots.AddCert(parsed)
+	clientTLS := &tls.Config{RootCAs: roots, ServerName: "xhttp.test", MinVersion: tls.VersionTLS12}
+	destination := xnet.TCPDestination(xnet.LocalHostIP, port)
+
+	for _, mode := range []string{"auto", "packet-up", "stream-up", "stream-one"} {
+		t.Run(mode, func(t *testing.T) {
+			var dials atomic.Int32
+			transport, err := newXHTTPTransport(&splithttp.Config{Host: "xhttp.test", Path: "/xhttp", Mode: mode}, destination, clientTLS, func(ctx context.Context) (net.Conn, error) {
+				dials.Add(1)
+				return (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = transport.Close() })
+
+			first, err := transport.Dial(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := transport.Dial(context.Background())
+			if err != nil {
+				_ = first.Close()
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = first.Close(); _ = second.Close() })
+			if _, err := first.Write([]byte("first")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := second.Write([]byte("second")); err != nil {
+				t.Fatal(err)
+			}
+			if err := first.Close(); err != nil {
+				t.Fatal(err)
+			}
+			got := make([]byte, len("reply:second"))
+			read := make(chan error, 1)
+			go func() { _, err := io.ReadFull(second, got); read <- err }()
+			select {
+			case err := <-read:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("second HTTP/2 stream did not survive sibling cancellation")
+			}
+			if string(got) != "reply:second" {
+				t.Fatalf("response = %q", got)
+			}
+			if dials.Load() == 0 {
+				t.Fatal("protected raw dial was not used")
+			}
+			if err := transport.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := transport.Dial(context.Background()); !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("Dial after Close = %v", err)
+			}
+		})
+	}
+}
+
+func TestXHTTPTransportRejectsUnsupportedBeforeDial(t *testing.T) {
+	destination := xnet.TCPDestination(xnet.LocalHostIP, 443)
+	for _, cfg := range []*splithttp.Config{
+		{Mode: "h2c"},
+		{Mode: "packet-up", DownloadSettings: &internet.StreamConfig{}},
+
+		{Mode: "packet-up", ScMaxBufferedPosts: 1},
+	} {
+		called := false
+		_, err := newXHTTPTransport(cfg, destination, &tls.Config{}, func(context.Context) (net.Conn, error) {
+			called = true
+			return nil, errors.New("unexpected dial")
+		})
+		if !errors.Is(err, engine.ErrUnsupported) || called {
+			t.Fatalf("cfg %#v: err=%v dial=%t", cfg, err, called)
+		}
+	}
+	_, err := newXHTTPTransport(&splithttp.Config{Mode: "packet-up"}, destination, &tls.Config{NextProtos: []string{"http/1.1"}}, func(context.Context) (net.Conn, error) {
+		return nil, errors.New("unexpected dial")
+	})
+	if !errors.Is(err, engine.ErrUnsupported) {
+		t.Fatalf("HTTP/1.1 ALPN: %v", err)
+	}
+}

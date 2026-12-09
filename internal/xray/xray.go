@@ -180,6 +180,18 @@ func Prepare(raw, assets string) (*Profile, error) {
 	if err != nil {
 		return nil, configError("invalid JSON")
 	}
+	if hasManagedTransport(document) {
+		// Build only outbounds here; routing may need the host's geo assets,
+		// whose process-wide location is installed only by the active runtime.
+		outboundJSON := append([]byte(`{"outbounds":`), document["outbounds"]...)
+		config, err := core.LoadConfig("json", bytes.NewReader(append(outboundJSON, '}')))
+		if err != nil {
+			return nil, configError("managed transport configuration")
+		}
+		if err := prepareManagedTransports(config, false); err != nil {
+			return nil, err
+		}
+	}
 	return &Profile{raw: encoded, assets: assets, inbound: meta, balancers: balancers}, nil
 }
 
@@ -221,9 +233,7 @@ func validateOutbounds(document map[string]json.RawMessage) error {
 				return configError("stream settings")
 			}
 			switch stream.Network {
-			case "", "tcp", "raw", "ws", "websocket", "httpupgrade":
-			case "grpc":
-				return unsupported("gRPC clients outlive the session")
+			case "", "tcp", "raw", "ws", "websocket", "httpupgrade", "xhttp", "splithttp", "grpc":
 			default:
 				return unsupported("outbound transport network")
 			}
@@ -232,7 +242,7 @@ func validateOutbounds(document map[string]json.RawMessage) error {
 			}
 			for k, value := range stream.Sockopt {
 				switch strings.ToLower(k) {
-				case "interface", "mark", "customsockopt", "customsockopts":
+				case "interface", "mark", "customsockopt", "customsockopts", "dialerproxy":
 					return unsupported("socket path override")
 				case "addressportstrategy":
 					return unsupported("SRV/TXT lookup uses system DNS")
@@ -246,6 +256,151 @@ func validateOutbounds(document map[string]json.RawMessage) error {
 					}
 				}
 			}
+			if err := validateManagedRawStream(stream.Network, outbound.StreamSettings); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func hasManagedTransport(document map[string]json.RawMessage) bool {
+	var outbounds []struct {
+		StreamSettings json.RawMessage `json:"streamSettings"`
+	}
+	if json.Unmarshal(document["outbounds"], &outbounds) != nil {
+		return false
+	}
+	for _, outbound := range outbounds {
+		var stream struct{ Network string }
+		if json.Unmarshal(outbound.StreamSettings, &stream) == nil {
+			switch strings.ToLower(stream.Network) {
+			case "xhttp", "splithttp", "grpc":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateManagedRawStream(network string, raw json.RawMessage) error {
+	if network = strings.ToLower(network); network != "xhttp" && network != "splithttp" && network != "grpc" {
+		return nil
+	}
+	var stream map[string]json.RawMessage
+	if json.Unmarshal(raw, &stream) != nil {
+		return configError("stream settings")
+	}
+	fields := make(map[string]json.RawMessage, len(stream))
+	for key, value := range stream {
+		key = strings.ToLower(key)
+		if _, present := fields[key]; present {
+			return configError("ambiguous stream settings")
+		}
+		fields[key] = value
+	}
+	var security string
+	if json.Unmarshal(fields["security"], &security) != nil || !strings.EqualFold(security, "tls") {
+		return unsupported("managed transport requires TLS")
+	}
+	if value := fields["realitysettings"]; len(value) != 0 && string(value) != "null" {
+		return unsupported("managed transport REALITY")
+	}
+	if value := fields["finalmask"]; len(value) != 0 && string(value) != "null" {
+		return unsupported("transport masks require a separate underlay audit")
+	}
+	if err := validateManagedRawTLS(fields["tlssettings"]); err != nil {
+		return err
+	}
+	for _, forbidden := range []string{"tcpsettings", "rawsettings", "wssettings", "httpupgradesettings", "kcpsettings", "quicsettings", "hysteriaSettings", "masquesettings", "xdrivesettings"} {
+		if value := fields[strings.ToLower(forbidden)]; len(value) != 0 && string(value) != "null" {
+			return unsupported("managed transport option")
+		}
+	}
+	if socket := fields["sockopt"]; len(socket) > 0 && string(socket) != "null" {
+		if err := validateManagedRawSettings(socket, map[string]bool{"domainstrategy": true}, "managed socket"); err != nil {
+			return err
+		}
+	}
+	if network == "grpc" {
+		if len(fields["xhttpsettings"]) != 0 || len(fields["splithttpsettings"]) != 0 {
+			return unsupported("gRPC with XHTTP settings")
+		}
+		return validateManagedRawSettings(fields["grpcsettings"], map[string]bool{"authority": true, "servicename": true, "multimode": true}, "gRPC")
+	}
+	if len(fields["grpcsettings"]) != 0 {
+		return unsupported("XHTTP with gRPC settings")
+	}
+	if len(fields["xhttpsettings"]) != 0 && len(fields["splithttpsettings"]) != 0 {
+		return configError("ambiguous XHTTP settings")
+	}
+	settings := fields["xhttpsettings"]
+	if len(settings) == 0 {
+		settings = fields["splithttpsettings"]
+	}
+	if len(settings) != 0 && string(settings) != "null" {
+		if err := validateManagedRawSettings(settings, map[string]bool{"host": true, "path": true, "mode": true, "headers": true}, "XHTTP"); err != nil {
+			return err
+		}
+	}
+	var config struct{ Mode string }
+	if len(settings) != 0 && string(settings) != "null" && json.Unmarshal(settings, &config) != nil {
+		return configError("XHTTP settings")
+	}
+	switch config.Mode {
+	case "", "auto", "packet-up", "stream-up", "stream-one":
+		return nil
+	default:
+		return unsupported("XHTTP mode")
+	}
+}
+
+func validateManagedRawTLS(raw json.RawMessage) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var settings map[string]json.RawMessage
+	if json.Unmarshal(raw, &settings) != nil {
+		return configError("managed transport TLS settings")
+	}
+	for key, value := range settings {
+		switch strings.ToLower(key) {
+		case "fingerprint":
+			var fingerprint string
+			if json.Unmarshal(value, &fingerprint) != nil {
+				return configError("TLS fingerprint")
+			}
+			if fingerprint != "" {
+				return unsupported("TLS fingerprint")
+			}
+		case "echsockopt":
+			return unsupported("managed transport ECH")
+		case "alpn":
+			var protocols []string
+			if json.Unmarshal(value, &protocols) != nil {
+				return configError("TLS ALPN")
+			}
+			for _, protocol := range protocols {
+				if protocol != "h2" {
+					return unsupported("managed transport TLS ALPN")
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateManagedRawSettings(raw json.RawMessage, allowed map[string]bool, name string) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		return configError(name + " settings missing")
+	}
+	var settings map[string]json.RawMessage
+	if json.Unmarshal(raw, &settings) != nil {
+		return configError(name + " settings")
+	}
+	for key := range settings {
+		if !allowed[strings.ToLower(key)] {
+			return unsupported(name + " option")
 		}
 	}
 	return nil
@@ -349,14 +504,15 @@ func init() {
 
 // Runtime is the one active instance for a prepared profile.
 type Runtime struct {
-	profile  *Profile
-	instance *core.Instance
-	stack    tun.Stack
-	port     engine.Port
-	underlay engine.Underlay
-	inbound  inbound
-	ctx      context.Context
-	cancel   context.CancelFunc
+	profile    *Profile
+	instance   *core.Instance
+	stack      tun.Stack
+	port       engine.Port
+	underlay   engine.Underlay
+	inbound    inbound
+	ctx        context.Context
+	cancel     context.CancelFunc
+	transports *managedTransportRegistry
 
 	workers   sync.WaitGroup
 	handlerMu sync.Mutex
@@ -403,8 +559,8 @@ func installController() error {
 type underlayDialer struct{ internet.DefaultSystemDialer }
 
 func (d underlayDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.Destination, opts *internet.SocketConfig) (xnet.Conn, error) {
-	r := owner.Load()
-	if r == nil || r.closed.Load() || r.ctx.Err() != nil {
+	r := runtimeFromContext(ctx)
+	if r == nil {
 		return nil, engine.ErrUnderlay
 	}
 	if !dest.Address.Family().IsDomain() {
@@ -460,7 +616,9 @@ func (p *Profile) Start(ctx context.Context, port engine.Port, underlay engine.U
 	}
 
 	runtimeCtx, cancel := context.WithCancel(ctx)
-	runtime := &Runtime{profile: p, port: port, underlay: underlay, inbound: p.inbound, ctx: runtimeCtx, cancel: cancel}
+	runtime := &Runtime{profile: p, port: port, underlay: underlay, inbound: p.inbound, cancel: cancel}
+	runtime.ctx = context.WithValue(runtimeCtx, runtimeContextKey{}, runtime)
+	runtime.transports = newManagedTransportRegistry(runtime)
 	if !owner.CompareAndSwap(nil, runtime) {
 		cancel()
 		return nil, engine.ErrBusy
@@ -473,7 +631,10 @@ func (p *Profile) Start(ctx context.Context, port engine.Port, underlay engine.U
 	if err != nil {
 		return runtime.startFailure(configError("Xray configuration"))
 	}
-	runtime.instance, err = core.NewWithContext(runtimeCtx, config)
+	if err := prepareManagedTransports(config, true); err != nil {
+		return runtime.startFailure(err)
+	}
+	runtime.instance, err = core.NewWithContext(runtime.ctx, config)
 	if err != nil {
 		return runtime.startFailure(fmt.Errorf("%w: Xray initialization", engine.ErrStart))
 	}
@@ -538,6 +699,9 @@ func (r *Runtime) Close() error {
 		r.handlerMu.Lock()
 		r.handlerMu.Unlock()
 		var errs []error
+		if r.transports != nil {
+			errs = append(errs, r.transports.Close())
+		}
 		if r.stack != nil {
 			errs = append(errs, r.stack.Close())
 		}
@@ -624,12 +788,14 @@ func (r *Runtime) Probe(ctx context.Context, tag, rawURL string, status int) (ti
 	destination := xnet.TCPDestination(xnet.ParseAddress(host), xnet.Port(port))
 
 	started := time.Now()
-	dialCtx := session.SetForcedOutboundTagToContext(ctx, tag)
+	dialCtx, stop := r.requestContext(ctx)
+	defer stop()
+	dialCtx = session.SetForcedOutboundTagToContext(dialCtx, tag)
 	connection, err := core.Dial(dialCtx, r.instance, destination)
 	if err != nil {
-		return 0, contextOrProbeError(ctx)
+		return 0, contextOrProbeError(dialCtx)
 	}
-	if err := probeHTTPS(ctx, connection, target, status); err != nil {
+	if err := probeHTTPS(dialCtx, connection, target, status); err != nil {
 		return 0, err
 	}
 	return time.Since(started), nil
