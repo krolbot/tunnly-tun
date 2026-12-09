@@ -168,8 +168,14 @@ final class TunnelProvider: NEPacketTunnelProvider {
             let id = pending.id
             lifecycleQueue.asyncAfter(deadline: .now() + .seconds(15)) { [weak self] in
                 guard let self, self.pendingStart?.id == id else { return }
-                let waitingForNetwork = (try? self.session.state().status) == .offline
-                self.failStart(waitingForNetwork ? ProviderError.noUsableNetwork : ProviderError.startTimeout)
+                let state = try? self.session.state()
+                if state?.status == .offline {
+                    self.failStart(ProviderError.noUsableNetwork)
+                } else if state?.error == .underlayFailed {
+                    self.failStart(TunnelCoreError.underlayFailed)
+                } else {
+                    self.failStart(ProviderError.startTimeout)
+                }
             }
 
             setTunnelNetworkSettings(prepared.settings) { [weak self] error in
@@ -227,7 +233,10 @@ final class TunnelProvider: NEPacketTunnelProvider {
         }
         switch state.status {
         case .running: completePending(nil)
-        case .failed: failStart(state.error ?? TunnelCoreError.engineStartFailed)
+        // A newer network or DNS observation can still recover an underlay
+        // failure within the existing startup deadline.
+        case .failed where state.error != .underlayFailed:
+            failStart(state.error ?? TunnelCoreError.engineStartFailed)
         default:
             lifecycleQueue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
                 self?.checkStartup(id)

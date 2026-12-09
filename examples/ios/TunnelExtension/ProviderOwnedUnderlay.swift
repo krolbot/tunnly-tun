@@ -11,9 +11,9 @@ final class ProviderOwnedUnderlay {
         private let dnsInterface: UInt32?
         private let ipv4: Bool
         private let ipv6: Bool
-        private var gateways: [String: [String]] = [:]
+        private var watch: GatewayDNSWatch
 
-        init(path: NWPath) {
+        init(path: NWPath, watch: GatewayDNSWatch) {
             let physical = path.availableInterfaces.filter { interface in
                 switch interface.type {
                 case .wifi, .cellular, .wiredEthernet: return path.usesInterfaceType(interface.type)
@@ -23,6 +23,7 @@ final class ProviderOwnedUnderlay {
             dnsInterface = physical.count == 1 ? UInt32(exactly: physical[0].index) : nil
             ipv4 = path.supportsIPv4
             ipv6 = path.supportsIPv6
+            self.watch = watch
         }
 
         func invalidate() {
@@ -32,44 +33,51 @@ final class ProviderOwnedUnderlay {
         }
 
         func protects(_ fd: Int) -> Bool {
-            fd >= 0 && isActive
+            lock.lock()
+            defer { lock.unlock() }
+            return fd >= 0 && active
         }
 
         func resolve(_ host: String) -> [String] {
-            guard isActive, let dnsInterface else { return [] }
-            let addresses = PhysicalGatewayDNS.resolve(host, on: dnsInterface, ipv4: ipv4, ipv6: ipv6)
+            guard let name = PhysicalGatewayDNS.unicastName(host), let dnsInterface,
+                  let lookup = begin(name) else { return [] }
+            let answer = PhysicalGatewayDNS.resolve(name, on: dnsInterface, ipv4: ipv4, ipv6: ipv6)
             lock.lock()
             defer { lock.unlock() }
             guard active else { return [] }
-            if !addresses.isEmpty, (gateways[host] != nil || gateways.count < 4) {
-                gateways[host] = addresses.sorted()
-            }
-            return addresses
+            _ = watch.record(answer, for: lookup, onDemand: true, at: .now())
+            // Return only this query's own data, never the watch's previous answers.
+            return answer.addresses
         }
 
-        func refreshKnownGateways() -> Bool {
-            lock.lock()
-            let known = gateways
-            let isActive = active
-            lock.unlock()
-            guard isActive, let dnsInterface else { return false }
-            var refreshed: [String: [String]] = [:]
-            for (host, previous) in known {
-                let addresses = PhysicalGatewayDNS.resolve(host, on: dnsInterface, ipv4: ipv4, ipv6: ipv6).sorted()
-                if !addresses.isEmpty, addresses != previous { refreshed[host] = addresses }
+        func refreshDueGateways() -> GatewayDNSWatch? {
+            guard let dnsInterface else { return nil }
+            for name in dueNames() {
+                guard let lookup = begin(name) else { return nil }
+                let answer = PhysicalGatewayDNS.resolve(name, on: dnsInterface, ipv4: ipv4, ipv6: ipv6)
+                if let changed = applyRefresh(answer, for: lookup) { return changed }
             }
-            guard !refreshed.isEmpty else { return false }
-            lock.lock()
-            defer { lock.unlock() }
-            guard active else { return false }
-            for (host, addresses) in refreshed { gateways[host] = addresses }
-            return true
+            return nil
         }
 
-        private var isActive: Bool {
+        private func dueNames() -> [String] {
             lock.lock()
             defer { lock.unlock() }
-            return active
+            return active ? watch.dueNames(at: .now(), limit: 4) : []
+        }
+
+        private func begin(_ name: String) -> GatewayDNSWatch.Lookup? {
+            lock.lock()
+            defer { lock.unlock() }
+            return active ? watch.begin(name) : nil
+        }
+
+        private func applyRefresh(_ answer: GatewayDNSAnswer, for lookup: GatewayDNSWatch.Lookup) -> GatewayDNSWatch? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard active, watch.record(answer, for: lookup, onDemand: false, at: .now()) == .changed else { return nil }
+            active = false
+            return watch
         }
     }
 
@@ -80,6 +88,7 @@ final class ProviderOwnedUnderlay {
     private var lastPath: NWPath?
     private var epoch: Int64 = 0
     private var started = false
+    private var refreshing = false
     private var onChange: ((Int64, ProviderLink?) -> Void)?
     private var refreshTimer: DispatchSourceTimer?
 
@@ -91,8 +100,8 @@ final class ProviderOwnedUnderlay {
             monitor.pathUpdateHandler = { [weak self] path in self?.publish(path) }
             monitor.start(queue: queue)
             let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + .seconds(60), repeating: .seconds(60))
-            timer.setEventHandler { [weak self] in self?.refreshKnownGateways() }
+            timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2), leeway: .milliseconds(500))
+            timer.setEventHandler { [weak self] in self?.refreshGateways() }
             refreshTimer = timer
             timer.resume()
         }
@@ -104,6 +113,7 @@ final class ProviderOwnedUnderlay {
             started = false
             current?.invalidate()
             current = nil
+            lastPath = nil
             onChange = nil
             refreshTimer?.cancel()
             refreshTimer = nil
@@ -114,15 +124,21 @@ final class ProviderOwnedUnderlay {
     private func publish(_ path: NWPath) {
         guard started, lastPath != path else { return }
         lastPath = path
+        publishGeneration(path)
+    }
+
+    private func publishGeneration(_ path: NWPath, watch: GatewayDNSWatch = GatewayDNSWatch()) {
         current?.invalidate()
         epoch += 1
-
         let link: ProviderLink?
         if path.status == .satisfied {
-            let generation = Generation(path: path)
+            let generation = Generation(path: path, watch: watch)
             current = generation
             // Network Extension routes the provider's tunnel connection. The link rejects retired generations.
-            link = self.link(for: generation)
+            link = ProviderLink(
+                protect: { [weak generation] fd in generation?.protects(fd) ?? false },
+                resolve: { [weak generation] host in generation?.resolve(host) ?? [] }
+            )
         } else {
             current = nil
             link = nil
@@ -130,26 +146,18 @@ final class ProviderOwnedUnderlay {
         onChange?(epoch, link)
     }
 
-    private func refreshKnownGateways() {
-        guard let generation = current else { return }
-        // shortcut: refreshes up to four resolved gateway hosts once a minute; use a public DNS-change event if Apple adds one.
+    private func refreshGateways() {
+        guard started, !refreshing, let generation = current else { return }
+        refreshing = true
         refreshQueue.async { [weak self, weak generation] in
-            guard let self, let generation, generation.refreshKnownGateways() else { return }
+            guard let self else { return }
+            let watch = generation?.refreshDueGateways()
             self.queue.async {
-                guard self.started, self.current === generation, let path = self.lastPath else { return }
-                generation.invalidate()
-                let next = Generation(path: path)
-                self.current = next
-                self.epoch += 1
-                self.onChange?(self.epoch, self.link(for: next))
+                self.refreshing = false
+                guard self.started, let generation, self.current === generation,
+                      let watch, let path = self.lastPath else { return }
+                self.publishGeneration(path, watch: watch)
             }
         }
-    }
-
-    private func link(for generation: Generation) -> ProviderLink {
-        ProviderLink(
-            protect: { [weak generation] fd in generation?.protects(fd) ?? false },
-            resolve: { [weak generation] host in generation?.resolve(host) ?? [] }
-        )
     }
 }

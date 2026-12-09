@@ -29,6 +29,9 @@ jobs:
             examples/ios/Tests/PacketFlowAdapterCheck.swift \
             -o "$tests/packet-flow-adapter-check"
           DYLD_LIBRARY_PATH="$tests" "$tests/packet-flow-adapter-check"
+          xcrun --sdk macosx swiftc examples/ios/TunnelExtension/GatewayDNSWatch.swift \
+            examples/ios/Tests/GatewayDNSWatchCheck.swift -o "$tests/gateway-dns-watch-check"
+          "$tests/gateway-dns-watch-check"
           brew install xcodegen
           consumer=$(mktemp -d)
           trap 'rm -rf -- "$tests" "$consumer"' EXIT
