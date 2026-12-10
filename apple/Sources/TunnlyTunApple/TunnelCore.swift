@@ -269,14 +269,14 @@ public final class PacketCapture {
     fileprivate init(_ value: TTMobilePacketCapture) { self.value = value }
     public func stop() { value.stop() }
     public func discard() { value.discard() }
-    public func stats() -> PacketCaptureStats {
-        let stats = value.stats()
+    public func stats() throws -> PacketCaptureStats {
+        guard let stats = value.stats() else { throw TunnelCoreError.bridgeFailure }
         return PacketCaptureStats(generation: stats.generation, seen: stats.seen, truncated: stats.truncated,
                                   lost: stats.lost, pending: stats.pending, active: stats.active)
     }
     /// Returns one complete PCAPNG file in memory, or empty data if no packets were retained.
     public func drainPCAPNG(maxPackets: Int = 256) throws -> Data {
-        try nativeCall { try value.drainPCAPNG(maxPackets) ?? Data() }
+        try nativeCall { try value.drainPCAPNG(maxPackets).data ?? Data() }
     }
 }
 

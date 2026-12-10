@@ -96,10 +96,14 @@ func TestPacketCaptureRetainsOriginalBytesAndFencesNetworkEpoch(t *testing.T) {
 	if got := capture.Stats(); got.Active || got.Seen != 3 || got.Lost != 1 || got.Truncated != 3 || got.Pending != 2 {
 		t.Fatalf("stats: %+v", got)
 	}
-	data, err := capture.DrainPCAPNG(2)
-	if err != nil {
-		t.Fatal(err)
+	if chunk, err := capture.DrainPCAPNG(0); chunk != nil || !errors.Is(err, engine.ErrConfig) {
+		t.Fatalf("invalid drain: %v, %v", chunk, err)
 	}
+	chunk, err := capture.DrainPCAPNG(2)
+	if err != nil || chunk == nil {
+		t.Fatalf("drain: %v, %v", chunk, err)
+	}
+	data := chunk.Data
 	var packets [][]byte
 	for len(data) > 0 {
 		if len(data) < 12 {
@@ -120,7 +124,7 @@ func TestPacketCaptureRetainsOriginalBytesAndFencesNetworkEpoch(t *testing.T) {
 	if len(packets) != 2 || packets[0][15] != 2 || !bytes.Equal(packets[1], packet[:24]) {
 		t.Fatal("packet order or original bytes changed")
 	}
-	if data, err := capture.DrainPCAPNG(2); err != nil || len(data) != 0 {
+	if chunk, err := capture.DrainPCAPNG(2); err != nil || chunk == nil || len(chunk.Data) != 0 {
 		t.Fatal("second drain was not empty")
 	}
 }

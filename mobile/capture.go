@@ -38,6 +38,11 @@ type PacketCaptureStats struct {
 	Active                                     bool
 }
 
+// PacketCaptureChunk keeps an empty drain distinct from an error in Swift.
+type PacketCaptureChunk struct {
+	Data []byte
+}
+
 func (s *Session) captureAttemptLocked() (*attempt, error) {
 	if s.closing {
 		return nil, engine.ErrStopped
@@ -109,15 +114,15 @@ func (c *PacketCapture) Stats() *PacketCaptureStats {
 }
 
 // DrainPCAPNG consumes at most maxPackets and returns a standalone capture file in memory.
-// An empty result means no packets were buffered. No files are created by the SDK.
-func (c *PacketCapture) DrainPCAPNG(maxPackets int) ([]byte, error) {
+// An empty Data field means no packets were buffered. No files are created by the SDK.
+func (c *PacketCapture) DrainPCAPNG(maxPackets int) (*PacketCaptureChunk, error) {
 	if maxPackets < 1 || maxPackets > 4096 {
 		return nil, engine.ErrConfig
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.count == 0 {
-		return nil, nil
+		return &PacketCaptureChunk{}, nil
 	}
 	data := pcapHeader(c.snap)
 	for range min(maxPackets, c.count) {
@@ -132,7 +137,7 @@ func (c *PacketCapture) DrainPCAPNG(maxPackets int) ([]byte, error) {
 		c.head = (c.head + 1) % len(c.slots)
 		c.count--
 	}
-	return data, nil
+	return &PacketCaptureChunk{Data: data}, nil
 }
 
 var pcapEndian = binary.LittleEndian

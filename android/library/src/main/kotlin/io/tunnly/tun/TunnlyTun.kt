@@ -234,7 +234,7 @@ class PacketCapture internal constructor(private val native: NativePacketCapture
     }
     /** Returns one complete PCAPNG file in memory, or empty bytes if no packets were retained. */
     fun drainPcapng(maxPackets: Int = 256): ByteArray =
-        nativeCall { native.drainPCAPNG(maxPackets.toLong()) ?: ByteArray(0) }
+        nativeCall { native.drainPCAPNG(maxPackets.toLong()).data ?: ByteArray(0) }
 }
 
 /** Socket binding and DNS for a single physical [Network]. */
