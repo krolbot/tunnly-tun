@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package io.tunnly.tun
 
+import android.net.ConnectivityManager
 import android.net.DnsResolver
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
@@ -12,6 +14,8 @@ import io.tunnly.tun.nativebridge.mobile.Probe
 import io.tunnly.tun.nativebridge.mobile.Profile
 import io.tunnly.tun.nativebridge.mobile.Replacement
 import io.tunnly.tun.nativebridge.mobile.Session
+import io.tunnly.tun.nativebridge.mobile.FlowCapture as NativeFlowCapture
+import io.tunnly.tun.nativebridge.mobile.PacketCapture as NativePacketCapture
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -154,6 +158,14 @@ class TunnelSession internal constructor(private val native: Session) {
     fun probe(tag: String, url: String, expectedStatus: Int = 204, timeoutMs: Long = 3_000): LatencyProbe =
         nativeCall { LatencyProbe(native.newProbe(tag, url, expectedStatus.toLong(), timeoutMs)) }
 
+    /** Captures newly observed Xray flows. Stopping observation does not stop traffic. */
+    fun startFlowCapture(maxFlows: Int = 1024): FlowCapture =
+        nativeCall { FlowCapture(native.startFlowCapture(maxFlows.toLong())) }
+
+    /** Explicitly enables raw packet capture for this engine generation. */
+    fun startPacketCapture(maxPackets: Int = 512, snapLength: Int = 1500): PacketCapture =
+        nativeCall { PacketCapture(native.startPacketCapture(maxPackets.toLong(), snapLength.toLong())) }
+
     fun startAuto(balancer: String, url: String, expectedStatus: Int = 204) {
         nativeCall { native.startAuto(balancer, url, expectedStatus.toLong()) }
     }
@@ -198,14 +210,43 @@ class LatencyProbe internal constructor(private val native: Probe) {
     fun awaitLatencyMs(): Long = nativeCall { native.awaitResult().latencyMs }
 }
 
-/** Protection, socket binding, and DNS for a single physical [Network]. */
-class AndroidLink(vpnService: VpnService, network: Network) {
+class FlowCapture internal constructor(private val native: NativeFlowCapture) {
+    fun stop() { native.stop() }
+    fun closeFlow(id: Long): Boolean = native.closeFlow(id)
+    /** Contains unredacted observations. Do not copy it to ordinary logs. */
+    fun snapshotJson(): String = native.snapshotJSON()
+}
+
+data class PacketCaptureStats(
+    val generation: Long,
+    val seen: Long,
+    val truncated: Long,
+    val lost: Long,
+    val pending: Long,
+    val active: Boolean,
+)
+
+class PacketCapture internal constructor(private val native: NativePacketCapture) {
+    fun stop() { native.stop() }
+    fun discard() { native.discard() }
+    fun stats(): PacketCaptureStats = native.stats().let {
+        PacketCaptureStats(it.generation, it.seen, it.truncated, it.lost, it.pending, it.active)
+    }
+    /** Returns one complete PCAPNG file in memory, or empty bytes if no packets were retained. */
+    fun drainPcapng(maxPackets: Int = 256): ByteArray =
+        nativeCall { native.drainPCAPNG(maxPackets.toLong()) ?: ByteArray(0) }
+}
+
+/** Socket binding and DNS for a single physical [Network]. */
+class AndroidLink private constructor(network: Network, vpnService: VpnService?) {
+    constructor(vpnService: VpnService, network: Network) : this(network, vpnService)
+
     internal val native: Link = object : Link {
         override fun protect(fd: Long): Boolean {
             if (fd !in 0..Int.MAX_VALUE.toLong()) return false
             val socket = fd.toInt()
             return try {
-                if (!vpnService.protect(socket)) return false
+                if (vpnService != null && !vpnService.protect(socket)) return false
                 ParcelFileDescriptor.fromFd(socket).use { network.bindSocket(it.fileDescriptor) }
                 true
             } catch (_: IOException) {
@@ -245,12 +286,39 @@ class AndroidLink(vpnService: VpnService, network: Network) {
             }
         }
     }
+    companion object {
+        internal fun probeOnly(network: Network): AndroidLink = AndroidLink(network, null)
+    }
 }
 
 object TunnlyTun {
     @JvmStatic
     fun prepare(kind: ProfileKind, raw: String, assets: String = ""): TunnelProfile =
         nativeCall { TunnelProfile(Mobile.prepare(kind.wireName, raw, assets)) }
+
+    /** No VpnService or VPN permission. Requires a non-VPN network and ACCESS_NETWORK_STATE. */
+    @JvmStatic
+    fun probeOffline(
+        profile: TunnelProfile,
+        connectivity: ConnectivityManager,
+        network: Network,
+        url: String,
+        outboundTag: String = "",
+        destinationIp: String = "",
+        expectedStatus: Int = 204,
+        timeoutMs: Long = 5_000,
+    ): LatencyProbe {
+        val capabilities = connectivity.getNetworkCapabilities(network)
+        if (capabilities == null || !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        ) throw TunnelException(TunnelErrorCode.NETWORK_UNAVAILABLE)
+        return nativeCall {
+            LatencyProbe(Mobile.newOfflineProbe(
+                profile.native, AndroidLink.probeOnly(network).native, outboundTag, url,
+                destinationIp, expectedStatus.toLong(), timeoutMs,
+            ))
+        }
+    }
 
     /** Starts on a duplicate of [tun]. Pass null for [link] to wait offline for a network update. */
     @JvmStatic

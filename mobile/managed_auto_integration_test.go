@@ -73,12 +73,29 @@ func TestAutoSelectionSwitchesManagedXHTTPToGRPCWithoutRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	link := &managedAutoLink{allow: true}
+	// This destination has no listener. Each proxy peer redirects it to its
+	// own HTTPS server, so a direct fallback cannot produce a passing result.
+	for _, tag := range []string{"out-a-xhttp", "out-b-grpc"} {
+		probe, err := NewOfflineProbe(profile, link, tag, "https://127.0.0.1:1/probe", "", http.StatusNoContent, 5000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := probe.AwaitResult(); err != nil {
+			t.Fatalf("offline %s: %v", tag, err)
+		}
+	}
+	if xhttpRequests.Load() != 1 || grpcRequests.Load() != 1 {
+		t.Fatal("offline probes did not reach their respective peers")
+	}
+	xhttpRequests.Store(0)
+	grpcRequests.Store(0)
+	link.calls.Store(0)
 	pipe, err := NewPacketPipe(1500)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer pipe.Close()
-	link := &managedAutoLink{allow: true}
 	session, err := Start(profile, pipe, link)
 	if err != nil {
 		t.Fatal(err)

@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/krolbot/tunnly-tun/internal/awg"
@@ -16,9 +17,10 @@ import (
 )
 
 type Profile struct {
-	plan  engine.NetworkPlan
-	start func(context.Context, engine.Port, engine.Underlay, int) (engine.Runtime, error)
-	awg   bool
+	plan    engine.NetworkPlan
+	start   func(context.Context, engine.Port, engine.Underlay, int) (engine.Runtime, error)
+	awg     bool
+	measure measureProfile
 }
 
 func Prepare(kind, raw, assets string) (*Profile, error) {
@@ -31,25 +33,34 @@ func Prepare(kind, raw, assets string) (*Profile, error) {
 		if err != nil {
 			return nil, publicError(err)
 		}
-		return &Profile{p.Plan(), func(c context.Context, t engine.Port, l engine.Underlay, m int) (engine.Runtime, error) {
+		plan := p.Plan()
+		return &Profile{plan: plan, awg: true, start: func(c context.Context, t engine.Port, l engine.Underlay, m int) (engine.Runtime, error) {
 			r, e := p.Start(c, t, l, m)
 			if r == nil {
 				return nil, e
 			}
 			return r, e
-		}, true}, nil
+		}, measure: func(c context.Context, l engine.Underlay, _, raw string, ip netip.Addr, status int, timeout time.Duration) (time.Duration, error) {
+			mtu := plan.MTU
+			if mtu == 0 {
+				mtu = 1280
+			}
+			return p.MeasureHTTPS(c, l, mtu, raw, ip, status, timeout)
+		}}, nil
 	case "xray":
 		p, err := xray.Prepare(raw, assets)
 		if err != nil {
 			return nil, publicError(err)
 		}
-		return &Profile{p.Plan(), func(c context.Context, t engine.Port, l engine.Underlay, m int) (engine.Runtime, error) {
+		return &Profile{plan: p.Plan(), start: func(c context.Context, t engine.Port, l engine.Underlay, m int) (engine.Runtime, error) {
 			r, e := p.Start(c, t, l, m)
 			if r == nil {
 				return nil, e
 			}
 			return r, e
-		}, false}, nil
+		}, measure: func(c context.Context, l engine.Underlay, tag, raw string, _ netip.Addr, status int, _ time.Duration) (time.Duration, error) {
+			return xray.Measure(c, p, l, raw, status, tag)
+		}}, nil
 	default:
 		return nil, engine.ErrUnsupported
 	}
@@ -153,6 +164,7 @@ type attempt struct {
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 	runtime engine.Runtime
+	packets atomic.Pointer[PacketCapture]
 }
 type phase string
 
@@ -360,7 +372,7 @@ func (s *Session) run() {
 		rawPort, err := s.open()
 		var port *attemptPort
 		if err == nil {
-			port = &attemptPort{Port: rawPort, failed: make(chan struct{}), traffic: traffic, ctx: ctx,
+			port = &attemptPort{Port: rawPort, failed: make(chan struct{}), traffic: traffic, ctx: ctx, attempt: a,
 				ready: make(chan struct{}), closed: make(chan struct{}),
 			}
 			if pp, ok := rawPort.(*packetPort); ok {

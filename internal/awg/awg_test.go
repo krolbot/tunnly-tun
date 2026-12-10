@@ -3,11 +3,20 @@ package awg
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
+	"net/http"
 	"net/netip"
 	"strings"
 	"sync"
@@ -20,6 +29,7 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	"github.com/krolbot/tunnly-tun/internal/engine"
 	"golang.org/x/crypto/curve25519"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
 
 const testProfile = `[Interface]
@@ -233,6 +243,103 @@ AllowedIPs = 10.7.0.1/32`, clientPrivate, serverPublic, serverAddress.Port()))
 	if got := waitWirePacket(t, clientPort.out); string(got) != string(response) {
 		t.Fatalf("failover client received %x, want %x", got, response)
 	}
+}
+
+func TestMeasureHTTPSUsesFreshAWGAndUserspaceStack(t *testing.T) {
+	clientPrivate := testKey(1)
+	serverPrivate := testKey(33)
+	clientPublic := testPublicKey(t, clientPrivate)
+	serverPublic := testPublicKey(t, serverPrivate)
+
+	serverPort, err := newProbeStack([]netip.Addr{netip.MustParseAddr("10.7.0.1")}, 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverBind := &protectedBind{underlay: fakeUnderlay{}}
+	serverTun := &portTUN{port: serverPort, mtu: 1500, events: make(chan tun.Event)}
+	server := device.NewDevice(serverTun, serverBind, &device.Logger{Verbosef: device.DiscardLogf, Errorf: device.DiscardLogf})
+	defer server.Close()
+	if err := server.IpcSet("private_key=" + testKeyHex(t, serverPrivate) + "\npublic_key=" + testKeyHex(t, clientPublic) + "\nallowed_ip=10.7.0.2/32\n\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Up(); err != nil {
+		t.Fatal(err)
+	}
+
+	local := netip.MustParseAddrPort("10.7.0.1:8443")
+	listener, err := gonet.ListenTCP(serverPort.stack, probeAddress(local), probeProtocol(local.Addr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, roots := testCertificate(t, "probe.test")
+	httpsServer := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/ok", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})}
+	defer httpsServer.Close()
+	serverTLSConfig := &tls.Config{Certificates: []tls.Certificate{certificate}}
+	go func() { _ = httpsServer.Serve(tls.NewListener(listener, serverTLSConfig)) }()
+
+	profile, err := Prepare(fmt.Sprintf(`[Interface]
+PrivateKey = %s
+Address = 10.7.0.2/24
+MTU = 1500
+
+[Peer]
+PublicKey = %s
+Endpoint = %s
+AllowedIPs = 0.0.0.0/0`, clientPrivate, serverPublic, serverBind.v4.LocalAddr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := &tls.Config{RootCAs: roots}
+	if elapsed, err := profile.measureHTTPS(context.Background(), fakeUnderlay{}, 1500, "https://probe.test:8443/ok", netip.MustParseAddr("10.7.0.1"), http.StatusNoContent, 3*time.Second, config); err != nil || elapsed <= 0 {
+		t.Fatalf("MeasureHTTPS = (%v, %v)", elapsed, err)
+	}
+	if _, err := profile.measureHTTPS(context.Background(), fakeUnderlay{}, 1500, "https://probe.test:8443/redirect", netip.MustParseAddr("10.7.0.1"), http.StatusNoContent, 3*time.Second, config); !errors.Is(err, engine.ErrProbe) {
+		t.Fatalf("redirect was not rejected: %v", err)
+	}
+}
+
+func testCertificate(t *testing.T, name string) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: name},
+		DNSNames:              []string{name},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKey, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, err := tls.X509KeyPair(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privateKey}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(parsed)
+	return certificate, roots
 }
 
 func testKey(first byte) string {

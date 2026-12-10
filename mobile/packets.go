@@ -16,6 +16,7 @@ type attemptPort struct {
 	engine.Port
 	ctx       context.Context
 	traffic   *packetTraffic
+	attempt   *attempt
 	ready     chan struct{}
 	closed    chan struct{}
 	failed    chan struct{}
@@ -48,6 +49,7 @@ func (p *attemptPort) ReadPacket(b []byte) (int, error) {
 		return 0, io.ErrClosedPipe
 	} else if n > 0 {
 		p.traffic.record(n, false)
+		p.capture(b[:n], 0)
 	}
 	return n, err
 }
@@ -68,8 +70,17 @@ func (p *attemptPort) WritePacket(b []byte) error {
 		p.failure.Do(func() { close(p.failed) })
 	} else if accepted {
 		p.traffic.record(len(b), true)
+		p.capture(b, 1)
 	}
 	return err
+}
+
+func (p *attemptPort) capture(packet []byte, direction uint32) {
+	if p.attempt != nil {
+		if capture := p.attempt.packets.Load(); capture != nil {
+			capture.record(packet, direction)
+		}
+	}
 }
 
 func (p *attemptPort) Close() error {

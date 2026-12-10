@@ -67,6 +67,18 @@ public enum TunnelCore {
         let plan = try nativeCall { try JSONDecoder().decode(TunnelNetworkPlan.self, from: Data(profile.networkPlanJSON().utf8)) }
         return PreparedTunnelProfile(value: profile, networkPlan: plan)
     }
+
+    /// Pass an outbound tag for Xray or a numeric destination IP for AmneziaWG. Uses no packet tunnel.
+    public static func probeOffline(
+        _ profile: PreparedTunnelProfile, link: ProviderLink, url: String,
+        outboundTag: String = "", destinationIP: String = "", status: Int = 204, timeoutMs: Int = 5000
+    ) throws -> LatencyProbe {
+        var error: NSError?
+        guard let probe = TTMobileNewOfflineProbe(
+            profile.value, NativeLink(link), outboundTag, url, destinationIP, status, timeoutMs, &error
+        ) else { throw bridgeError(error) }
+        return LatencyProbe(probe)
+    }
 }
 
 public enum TunnelPhase: String, Decodable {
@@ -164,6 +176,18 @@ public final class TunnelSession {
         return try nativeCall { LatencyProbe(try value.newProbe(tag, raw: url, status: status, timeoutMs: timeoutMs)) }
     }
 
+    /// Observes newly opened Xray flows. Stopping observation does not stop traffic.
+    public func startFlowCapture(maxFlows: Int = 1024) throws -> FlowCapture {
+        guard let value else { throw TunnelCoreError.stopped }
+        return try nativeCall { FlowCapture(try value.startFlowCapture(maxFlows)) }
+    }
+
+    /// Explicitly enables raw packet capture for this engine generation.
+    public func startPacketCapture(maxPackets: Int = 512, snapLength: Int = 1500) throws -> PacketCapture {
+        guard let value else { throw TunnelCoreError.stopped }
+        return try nativeCall { PacketCapture(try value.startPacketCapture(maxPackets, snap: snapLength)) }
+    }
+
     public func startAuto(balancer: String, url: String, status: Int = 204) throws {
         guard let value else { throw TunnelCoreError.stopped }
         try nativeCall { try value.startAuto(balancer, raw: url, status: status) }
@@ -220,6 +244,40 @@ public final class LatencyProbe {
     public func cancel() { value.cancel() }
     /// Call on a background worker; this waits for the bounded probe.
     public func wait() throws -> Int64 { try nativeCall { try value.awaitResult().latencyMs } }
+}
+
+public final class FlowCapture {
+    private let value: TTMobileFlowCapture
+    fileprivate init(_ value: TTMobileFlowCapture) { self.value = value }
+    public func stop() { value.stop() }
+    public func closeFlow(_ id: Int64) -> Bool { value.closeFlow(id) }
+    /// Contains unredacted observations. Do not copy it to ordinary logs.
+    public func snapshotJSON() -> String { value.snapshotJSON() }
+}
+
+public struct PacketCaptureStats {
+    public let generation: Int64
+    public let seen: Int64
+    public let truncated: Int64
+    public let lost: Int64
+    public let pending: Int64
+    public let active: Bool
+}
+
+public final class PacketCapture {
+    private let value: TTMobilePacketCapture
+    fileprivate init(_ value: TTMobilePacketCapture) { self.value = value }
+    public func stop() { value.stop() }
+    public func discard() { value.discard() }
+    public func stats() -> PacketCaptureStats {
+        let stats = value.stats()
+        return PacketCaptureStats(generation: stats.generation, seen: stats.seen, truncated: stats.truncated,
+                                  lost: stats.lost, pending: stats.pending, active: stats.active)
+    }
+    /// Returns one complete PCAPNG file in memory, or empty data if no packets were retained.
+    public func drainPCAPNG(maxPackets: Int = 256) throws -> Data {
+        try nativeCall { try value.drainPCAPNG(maxPackets) ?? Data() }
+    }
 }
 
 private func replacementError(_ code: String) -> TunnelCoreError? {

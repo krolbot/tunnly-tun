@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/krolbot/tunnly-tun/internal/engine"
+	"github.com/krolbot/tunnly-tun/internal/flowtrace"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
@@ -513,6 +514,7 @@ type Runtime struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	transports *managedTransportRegistry
+	trace      atomic.Pointer[flowtrace.Capture]
 
 	workers   sync.WaitGroup
 	handlerMu sync.Mutex
@@ -601,6 +603,36 @@ func (d underlayDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.De
 		err = e
 	}
 	return nil, err
+}
+
+// StartFlowTrace enables one bounded, local flow capture for this runtime.
+func (r *Runtime) StartFlowTrace(limit int) (*flowtrace.Capture, error) {
+	if limit < 1 {
+		return nil, configError("flow trace capacity")
+	}
+	for {
+		if r.closed.Load() {
+			return nil, engine.ErrStopped
+		}
+		current := r.trace.Load()
+		if current != nil {
+			if current.Active() {
+				return nil, engine.ErrBusy
+			}
+			r.trace.CompareAndSwap(current, nil)
+			continue
+		}
+		capture := flowtrace.New(limit)
+		if !r.trace.CompareAndSwap(nil, capture) {
+			continue
+		}
+		if r.closed.Load() {
+			r.trace.CompareAndSwap(capture, nil)
+			capture.Close()
+			return nil, engine.ErrStopped
+		}
+		return capture, nil
+	}
 }
 
 // Start creates Xray and attaches its public packet stack to the supplied port.
@@ -694,8 +726,11 @@ func (r *Runtime) restoreAssets() {
 
 func (r *Runtime) Close() error {
 	r.once.Do(func() {
-		r.cancel()
 		r.closed.Store(true)
+		if trace := r.trace.Swap(nil); trace != nil {
+			trace.Close()
+		}
+		r.cancel()
 		r.handlerMu.Lock()
 		r.handlerMu.Unlock()
 		var errs []error
@@ -821,7 +856,7 @@ func probeHTTPS(ctx context.Context, connection xnet.Conn, target *url.URL, stat
 	if err := request.Write(tlsConnection); err != nil {
 		return contextOrProbeError(ctx)
 	}
-	response, err := http.ReadResponse(bufio.NewReader(tlsConnection), request)
+	response, err := http.ReadResponse(bufio.NewReader(io.LimitReader(tlsConnection, 64<<10)), request)
 	if err != nil {
 		return contextOrProbeError(ctx)
 	}
@@ -867,6 +902,31 @@ type packetHandler struct {
 	ctx     context.Context
 }
 
+type tracedReader struct {
+	buf.Reader
+	flow *flowtrace.Handle
+}
+
+func (r tracedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	content, err := r.Reader.ReadMultiBuffer()
+	r.flow.AddUplink(int64(content.Len()))
+	return content, err
+}
+
+type tracedWriter struct {
+	buf.Writer
+	flow *flowtrace.Handle
+}
+
+func (w tracedWriter) WriteMultiBuffer(content buf.MultiBuffer) error {
+	n := int64(content.Len())
+	if err := w.Writer.WriteMultiBuffer(content); err != nil {
+		return err
+	}
+	w.flow.AddDownlink(n)
+	return nil
+}
+
 func (h *packetHandler) HandleConnection(connection xnet.Conn, destination xnet.Destination) {
 	h.runtime.handlerMu.Lock()
 	if h.runtime.closed.Load() {
@@ -888,6 +948,44 @@ func (h *packetHandler) HandleConnection(connection xnet.Conn, destination xnet.
 	})
 	ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: h.runtime.inbound.sniffing})
 	ctx = session.SubContextFromMuxInbound(ctx)
+
+	if capture := h.runtime.trace.Load(); capture != nil && capture.Active() {
+		flowCtx, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(flowCtx, func() { _ = connection.Close() })
+		source := ""
+		if address := connection.RemoteAddr(); address != nil {
+			source = address.String()
+		}
+		flow := capture.Open(flowtrace.Open{
+			Network:             destination.Network.String(),
+			Source:              source,
+			OriginalDestination: destination.String(),
+		}, cancel)
+		if flow != nil {
+			defer stop()
+			defer cancel()
+			outbound := &session.Outbound{}
+			flowCtx = session.ContextWithOutbounds(flowCtx, []*session.Outbound{outbound})
+			link := &transport.Link{
+				Reader: tracedReader{Reader: buf.NewReader(connection), flow: flow},
+				Writer: tracedWriter{Writer: buf.NewWriter(connection), flow: flow},
+			}
+			_ = h.runtime.instance.GetFeature(routing.DispatcherType()).(routing.Dispatcher).DispatchLink(flowCtx, destination, link)
+			target, routeTarget := "", ""
+			if outbound.Target.IsValid() {
+				target = outbound.Target.String()
+			}
+			if outbound.RouteTarget.IsValid() {
+				routeTarget = outbound.RouteTarget.String()
+			}
+			flow.Route(outbound.Tag, target, routeTarget)
+			flow.Finish()
+			return
+		}
+		stop()
+		cancel()
+	}
+
 	link := &transport.Link{Reader: buf.NewReader(connection), Writer: buf.NewWriter(connection)}
 	_ = h.runtime.instance.GetFeature(routing.DispatcherType()).(routing.Dispatcher).DispatchLink(ctx, destination, link)
 }
