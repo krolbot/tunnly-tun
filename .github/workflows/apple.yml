@@ -1,7 +1,5 @@
 name: Apple SDK
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,6 +12,8 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - run: bash scripts/install-ci-go.sh "$RUNNER_TEMP/go-sdk"
       - run: test "$(xcodebuild -version)" = $'Xcode 16.4\nBuild version 16F6'
       - run: scripts/build-apple.sh
@@ -55,3 +55,5 @@ jobs:
             dist/TunnlyTunApple.zip
             dist/TunnlyTunApple.zip.sha256
           if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

@@ -42,12 +42,10 @@ bindings, and native ABIs (`arm64-v8a`, `x86_64`) in one AAR. Both the SDK and
 the example require Android 12 (API 31) or later. The independent host in
 `examples/android` resolves the AAR from the local Maven repository in the SDK ZIP. Use `dist/tunnly-tun-android.zip` and its `.sha256` for distribution; the ZIP includes the Maven POM and the license inventory.
 
-The [Android SDK workflow](../.github/workflows/android.yml) uploads the SDK ZIP,
-checksum and debug sample APK. It does not publish a release.
+Run the [Android SDK workflow](../.github/workflows/android.yml) manually to get
+the SDK ZIP, checksum and debug sample APK. It does not publish a release.
 
 The script binds Android arm64 and amd64, packages the combined AAR, and builds
 the example in a temporary directory containing only the example sources and
-the bundled Maven repository. On Woodpecker, activate this repository and run a manual
-pipeline on `main` (`android-sdk` in `.woodpecker/android.yml`). The workflow
-verifies `dist/tunnly-tun-android.zip.sha256` in its workspace; retain the ZIP
-and checksum through your CI artifact storage. It does not publish a release.
+the bundled Maven repository. See [SDK distribution](../docs/sdk-distribution.md)
+for download and verification instructions.
