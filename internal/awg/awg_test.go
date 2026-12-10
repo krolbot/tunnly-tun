@@ -299,6 +299,9 @@ AllowedIPs = 0.0.0.0/0`, clientPrivate, serverPublic, serverBind.v4.LocalAddr())
 	if elapsed, err := profile.measureHTTPS(context.Background(), fakeUnderlay{}, 1500, "https://probe.test:8443/ok", netip.MustParseAddr("10.7.0.1"), http.StatusNoContent, 3*time.Second, config); err != nil || elapsed <= 0 {
 		t.Fatalf("MeasureHTTPS = (%v, %v)", elapsed, err)
 	}
+	// This fresh client uses the same peer identity. Let the server's
+	// per-peer initiation flood window elapse before testing the HTTP status.
+	time.Sleep(2 * device.HandshakeInitationRate)
 	if _, err := profile.measureHTTPS(context.Background(), fakeUnderlay{}, 1500, "https://probe.test:8443/redirect", netip.MustParseAddr("10.7.0.1"), http.StatusNoContent, 3*time.Second, config); !errors.Is(err, engine.ErrProbe) {
 		t.Fatalf("redirect was not rejected: %v", err)
 	}

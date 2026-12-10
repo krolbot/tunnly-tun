@@ -4,16 +4,19 @@ package mobile
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"sync"
 	"time"
 
-	"github.com/krolbot/tunnly-tun/internal/engine"
 	"github.com/krolbot/tunnly-tun/internal/flowtrace"
 )
 
 const packetCaptureBudget = 8 << 20
 const packetDrainBudget = 256 << 10
+
+// PacketCaptureChunk keeps an empty drain distinct from an error in Swift.
+type PacketCaptureChunk struct {
+	Data []byte
+}
 
 type capturedPacket struct {
 	at             int64
@@ -21,8 +24,8 @@ type capturedPacket struct {
 	size, captured int
 }
 
-// PacketCapture retains a bounded window of raw IP packets in memory.
-type PacketCapture struct {
+// packetCapture retains a bounded window of raw IP packets in memory.
+type packetCapture struct {
 	mu                    sync.Mutex
 	ctx                   context.Context
 	generation            int64
@@ -33,47 +36,16 @@ type PacketCapture struct {
 	stopped               bool
 }
 
-type PacketCaptureStats struct {
-	Generation, Seen, Truncated, Lost, Pending int64
-	Active                                     bool
+type packetCaptureStats struct {
+	Generation int64 `json:"generation"`
+	Seen       int64 `json:"seen"`
+	Truncated  int64 `json:"truncated"`
+	Lost       int64 `json:"lost"`
+	Pending    int64 `json:"pending"`
+	Active     bool  `json:"active"`
 }
 
-// PacketCaptureChunk keeps an empty drain distinct from an error in Swift.
-type PacketCaptureChunk struct {
-	Data []byte
-}
-
-func (s *Session) captureAttemptLocked() (*attempt, error) {
-	if s.closing {
-		return nil, engine.ErrStopped
-	}
-	if s.current == nil || s.state.Status != running || s.current.ctx.Err() != nil {
-		return nil, engine.ErrNoNetwork
-	}
-	return s.current, nil
-}
-
-// StartPacketCapture explicitly enables capture for this engine generation.
-// Limit is the number of packets retained, snap is the maximum bytes per packet.
-func (s *Session) StartPacketCapture(limit, snap int) (*PacketCapture, error) {
-	if limit < 1 || limit > 4096 || snap < 1 || snap > 65535 || limit*snap > packetCaptureBudget {
-		return nil, engine.ErrConfig
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	a, e := s.captureAttemptLocked()
-	if e != nil {
-		return nil, e
-	}
-	if old := a.packets.Load(); old != nil && old.Stats().Active {
-		return nil, engine.ErrBusy
-	}
-	c := &PacketCapture{ctx: a.ctx, generation: s.state.Engine, snap: snap, slots: make([]capturedPacket, limit), data: make([]byte, limit*snap)}
-	a.packets.Store(c)
-	return c, nil
-}
-
-func (c *PacketCapture) record(packet []byte, direction uint32) {
+func (c *packetCapture) record(packet []byte, direction uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.stopped || c.ctx.Err() != nil {
@@ -96,29 +68,17 @@ func (c *PacketCapture) record(packet []byte, direction uint32) {
 }
 
 // Stop seals the capture without affecting network traffic. Buffered data can still be drained.
-func (c *PacketCapture) Stop() { c.mu.Lock(); defer c.mu.Unlock(); c.stopped = true }
+func (c *packetCapture) Stop() { c.mu.Lock(); defer c.mu.Unlock(); c.stopped = true }
 
-// Discard stops the capture and releases its buffered data.
-func (c *PacketCapture) Discard() {
+func (c *packetCapture) stats() packetCaptureStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.stopped = true
-	clear(c.data)
-	c.data, c.slots, c.count = nil, nil, 0
+	return packetCaptureStats{c.generation, c.seen, c.truncated, c.lost, int64(c.count), !c.stopped && c.ctx.Err() == nil}
 }
 
-func (c *PacketCapture) Stats() *PacketCaptureStats {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return &PacketCaptureStats{c.generation, c.seen, c.truncated, c.lost, int64(c.count), !c.stopped && c.ctx.Err() == nil}
-}
-
-// DrainPCAPNG consumes at most maxPackets and returns a standalone capture file in memory.
+// drainPCAPNG consumes at most maxPackets and returns a standalone capture file in memory.
 // An empty Data field means no packets were buffered. No files are created by the SDK.
-func (c *PacketCapture) DrainPCAPNG(maxPackets int) (*PacketCaptureChunk, error) {
-	if maxPackets < 1 || maxPackets > 4096 {
-		return nil, engine.ErrConfig
-	}
+func (c *packetCapture) drainPCAPNG(maxPackets int) (*PacketCaptureChunk, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.count == 0 {
@@ -175,51 +135,4 @@ func pcapWords(data []byte, words ...uint32) []byte {
 
 type flowTracer interface {
 	StartFlowTrace(int) (*flowtrace.Capture, error)
-}
-
-// FlowCapture tracks new Xray flows for one engine generation.
-type FlowCapture struct {
-	ctx        context.Context
-	generation int64
-	trace      *flowtrace.Capture
-}
-
-func (s *Session) StartFlowCapture(limit int) (*FlowCapture, error) {
-	if limit < 1 || limit > 4096 {
-		return nil, engine.ErrConfig
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	a, e := s.captureAttemptLocked()
-	if e != nil {
-		return nil, e
-	}
-	r, ok := a.runtime.(flowTracer)
-	if !ok {
-		return nil, engine.ErrUnsupported
-	}
-	trace, e := r.StartFlowTrace(limit)
-	if e != nil {
-		return nil, publicError(e)
-	}
-	return &FlowCapture{a.ctx, s.state.Engine, trace}, nil
-}
-
-func (c *FlowCapture) Stop() { c.trace.Close() }
-
-// CloseFlow requests termination of one active flow recorded by this handle.
-func (c *FlowCapture) CloseFlow(id int64) bool {
-	return id > 0 && c.ctx.Err() == nil && c.trace.CloseFlow(uint64(id))
-}
-
-// SnapshotJSON returns generation, active, lost and the currently retained flows.
-func (c *FlowCapture) SnapshotJSON() string {
-	items, lost := c.trace.SnapshotWithLoss()
-	data, _ := json.Marshal(struct {
-		Generation int64            `json:"generation"`
-		Active     bool             `json:"active"`
-		Lost       int64            `json:"lost"`
-		Flows      []flowtrace.Flow `json:"flows"`
-	}{c.generation, c.ctx.Err() == nil && c.trace.Active(), lost, items})
-	return string(data)
 }

@@ -23,10 +23,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/krolbot/tunnly-tun/internal/diagnostics"
 	"github.com/krolbot/tunnly-tun/internal/engine"
 	"github.com/krolbot/tunnly-tun/internal/flowtrace"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	clog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
@@ -152,7 +154,6 @@ func Prepare(raw, assets string) (*Profile, error) {
 			return nil, unsupported("global Xray configuration")
 		}
 	}
-	document["log"] = json.RawMessage(`{"loglevel":"none","access":"none","error":"none"}`)
 	var routingConfig struct {
 		Balancers []struct {
 			Tag      string
@@ -505,16 +506,18 @@ func init() {
 
 // Runtime is the one active instance for a prepared profile.
 type Runtime struct {
-	profile    *Profile
-	instance   *core.Instance
-	stack      tun.Stack
-	port       engine.Port
-	underlay   engine.Underlay
-	inbound    inbound
-	ctx        context.Context
-	cancel     context.CancelFunc
-	transports *managedTransportRegistry
-	trace      atomic.Pointer[flowtrace.Capture]
+	profile         *Profile
+	instance        *core.Instance
+	stack           tun.Stack
+	port            engine.Port
+	underlay        engine.Underlay
+	inbound         inbound
+	ctx             context.Context
+	cancel          context.CancelFunc
+	transports      *managedTransportRegistry
+	trace           atomic.Pointer[flowtrace.Capture]
+	traceIDs        atomic.Uint64
+	tracedOutbounds sync.Map // *session.Outbound -> *flowtrace.Handle
 
 	workers   sync.WaitGroup
 	handlerMu sync.Mutex
@@ -622,7 +625,7 @@ func (r *Runtime) StartFlowTrace(limit int) (*flowtrace.Capture, error) {
 			r.trace.CompareAndSwap(current, nil)
 			continue
 		}
-		capture := flowtrace.New(limit)
+		capture := flowtrace.NewWithIDs(limit, &r.traceIDs)
 		if !r.trace.CompareAndSwap(nil, capture) {
 			continue
 		}
@@ -663,6 +666,10 @@ func (p *Profile) Start(ctx context.Context, port engine.Port, underlay engine.U
 	if err != nil {
 		return runtime.startFailure(configError("Xray configuration"))
 	}
+	if err := configureLogging(config); err != nil {
+		return runtime.startFailure(err)
+	}
+	configureRouteObservation(config)
 	if err := prepareManagedTransports(config, true); err != nil {
 		return runtime.startFailure(err)
 	}
@@ -910,6 +917,7 @@ type tracedReader struct {
 func (r tracedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	content, err := r.Reader.ReadMultiBuffer()
 	r.flow.AddUplink(int64(content.Len()))
+	observeTraceDNS(r.flow, content, true)
 	return content, err
 }
 
@@ -923,10 +931,22 @@ func (w tracedWriter) Interrupt()   { _ = common.Interrupt(w.Writer) }
 
 func (w tracedWriter) WriteMultiBuffer(content buf.MultiBuffer) error {
 	n := int64(content.Len())
+	var parts [][]byte
+	var dropped bool
+	if w.flow.DNSActive() {
+		parts, dropped = copyTraceDNS(content)
+		defer zeroTraceDNS(parts)
+	}
 	if err := w.Writer.WriteMultiBuffer(content); err != nil {
 		return err
 	}
 	w.flow.AddDownlink(n)
+	for _, part := range parts {
+		w.flow.ObserveDNS(part, false)
+	}
+	if dropped {
+		w.flow.DropDNS()
+	}
 	return nil
 }
 
@@ -951,6 +971,11 @@ func (h *packetHandler) HandleConnection(connection xnet.Conn, destination xnet.
 	})
 	ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: h.runtime.inbound.sniffing})
 	ctx = session.SubContextFromMuxInbound(ctx)
+	if diagnostics.FromContext(ctx).Enabled("debug") {
+		ctx = clog.ContextWithAccessMessage(ctx, &clog.AccessMessage{
+			From: connection.RemoteAddr(), To: destination, Status: clog.AccessAccepted,
+		})
+	}
 
 	if capture := h.runtime.trace.Load(); capture != nil && capture.Active() {
 		flowCtx, cancel := context.WithCancel(ctx)
@@ -963,17 +988,21 @@ func (h *packetHandler) HandleConnection(connection xnet.Conn, destination xnet.
 			Network:             destination.Network.String(),
 			Source:              source,
 			OriginalDestination: destination.String(),
+			DNS:                 traceDNSDestination(destination),
 		}, cancel)
 		if flow != nil {
 			defer stop()
 			defer cancel()
 			outbound := &session.Outbound{}
+			defer bindTraceOutbound(h.runtime, outbound, flow)()
 			flowCtx = session.ContextWithOutbounds(flowCtx, []*session.Outbound{outbound})
+			flowCtx = session.TrackedConnectionError(flowCtx, traceErrorObserver{flow: flow})
 			link := &transport.Link{
 				Reader: tracedReader{Reader: buf.NewReader(connection), flow: flow},
 				Writer: tracedWriter{Writer: buf.NewWriter(connection), flow: flow},
 			}
-			_ = h.runtime.instance.GetFeature(routing.DispatcherType()).(routing.Dispatcher).DispatchLink(flowCtx, destination, link)
+			err := h.runtime.instance.GetFeature(routing.DispatcherType()).(routing.Dispatcher).DispatchLink(flowCtx, destination, link)
+			recordTraceFailure(flow, flowtrace.FailureDispatch, err)
 			target, routeTarget := "", ""
 			if outbound.Target.IsValid() {
 				target = outbound.Target.String()

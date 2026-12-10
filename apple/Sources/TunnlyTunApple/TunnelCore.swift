@@ -111,6 +111,8 @@ public final class TunnelSession {
     private let adapter: PacketFlowAdapter
     private var pipe: TTMobilePacketPipe?
     private var value: TTMobileSession?
+    /// Local diagnostics for the most recently started session, including after stop.
+    public private(set) var diagnostics: TunnelDiagnostics?
 
     public init(
         packetFlow: TunnelPacketFlow,
@@ -140,8 +142,14 @@ public final class TunnelSession {
             pipe.close()
             throw bridgeError(error)
         }
+        guard let diagnostics = session.diagnostics() else {
+            pipe.close()
+            try nativeCall { try session.stop(5_000) }
+            throw TunnelCoreError.bridgeFailure
+        }
 
         self.pipe = pipe
+        self.diagnostics = TunnelDiagnostics(diagnostics)
         value = session
         adapter.attach(pipe: pipe)
     }
@@ -174,18 +182,6 @@ public final class TunnelSession {
     public func probe(tag: String, url: String, status: Int = 204, timeoutMs: Int = 3000) throws -> LatencyProbe {
         guard let value else { throw TunnelCoreError.stopped }
         return try nativeCall { LatencyProbe(try value.newProbe(tag, raw: url, status: status, timeoutMs: timeoutMs)) }
-    }
-
-    /// Observes newly opened Xray flows. Stopping observation does not stop traffic.
-    public func startFlowCapture(maxFlows: Int = 1024) throws -> FlowCapture {
-        guard let value else { throw TunnelCoreError.stopped }
-        return try nativeCall { FlowCapture(try value.startFlowCapture(maxFlows)) }
-    }
-
-    /// Explicitly enables raw packet capture for this engine generation.
-    public func startPacketCapture(maxPackets: Int = 512, snapLength: Int = 1500) throws -> PacketCapture {
-        guard let value else { throw TunnelCoreError.stopped }
-        return try nativeCall { PacketCapture(try value.startPacketCapture(maxPackets, snap: snapLength)) }
     }
 
     public func startAuto(balancer: String, url: String, status: Int = 204) throws {
@@ -246,37 +242,34 @@ public final class LatencyProbe {
     public func wait() throws -> Int64 { try nativeCall { try value.awaitResult().latencyMs } }
 }
 
-public final class FlowCapture {
-    private let value: TTMobileFlowCapture
-    fileprivate init(_ value: TTMobileFlowCapture) { self.value = value }
-    public func stop() { value.stop() }
-    public func closeFlow(_ id: Int64) -> Bool { value.closeFlow(id) }
-    /// Contains unredacted observations. Do not copy it to ordinary logs.
-    public func snapshotJSON() -> String { value.snapshotJSON() }
+public enum DiagnosticLogLevel: String {
+    case off, error, warning, info, debug
 }
 
-public struct PacketCaptureStats {
-    public let generation: Int64
-    public let seen: Int64
-    public let truncated: Int64
-    public let lost: Int64
-    public let pending: Int64
-    public let active: Bool
-}
+public final class TunnelDiagnostics {
+    private let value: TTMobileDiagnostics
+    fileprivate init(_ value: TTMobileDiagnostics) { self.value = value }
 
-public final class PacketCapture {
-    private let value: TTMobilePacketCapture
-    fileprivate init(_ value: TTMobilePacketCapture) { self.value = value }
-    public func stop() { value.stop() }
-    public func discard() { value.discard() }
-    public func stats() throws -> PacketCaptureStats {
-        guard let stats = value.stats() else { throw TunnelCoreError.bridgeFailure }
-        return PacketCaptureStats(generation: stats.generation, seen: stats.seen, truncated: stats.truncated,
-                                  lost: stats.lost, pending: stats.pending, active: stats.active)
+    public func setLogLevel(_ level: DiagnosticLogLevel) throws {
+        try nativeCall { try value.setLogLevel(level.rawValue) }
     }
-    /// Returns one complete PCAPNG file in memory, or empty data if no packets were retained.
-    public func drainPCAPNG(maxPackets: Int = 256) throws -> Data {
-        try nativeCall { try value.drainPCAPNG(maxPackets).data ?? Data() }
+
+    /// Zero disables the corresponding capture. Capture is scoped to the current engine.
+    public func configureCapture(maxFlows: Int = 0, maxPackets: Int = 0, snapLength: Int = 0) throws {
+        try nativeCall { try value.configureCapture(maxFlows, maxPackets: maxPackets, snapLength: snapLength) }
+    }
+
+    /// Both JSON views may contain sensitive local observations.
+    public func snapshotJSON() -> String { value.snapshotJSON() }
+    public func readEventsJSON(after: Int64 = 0, limit: Int = 128) throws -> String {
+        try nativeCall { try value.readEventsJSON(after, limit: limit) }
+    }
+
+    public func closeFlow(generation: Int64, id: Int64) -> Bool { value.closeFlow(generation, id_: id) }
+
+    /// Returns a complete PCAPNG section, or empty data if nothing is pending.
+    public func drainPCAPNG(generation: Int64, maxPackets: Int = 256) throws -> Data {
+        try nativeCall { try value.drainPCAPNG(generation, maxPackets: maxPackets).data ?? Data() }
     }
 }
 

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"sync/atomic"
@@ -57,7 +58,7 @@ func TestOfflineProbeHoldsOwnerUntilCleanup(t *testing.T) {
 	})
 }
 
-func TestPacketCaptureRetainsOriginalBytesAndFencesNetworkEpoch(t *testing.T) {
+func TestDiagnosticsCaptureRetainsBytesAndFencesGenerations(t *testing.T) {
 	var runtimePort engine.Port
 	var stops atomic.Int32
 	p := &Profile{start: func(_ context.Context, port engine.Port, _ engine.Underlay, _ int) (engine.Runtime, error) {
@@ -70,15 +71,22 @@ func TestPacketCaptureRetainsOriginalBytesAndFencesNetworkEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer session.Stop(1000)
 	waitState(t, session, "running")
-	capture, err := session.StartPacketCapture(2, 24)
-	if err != nil {
+	diagnostics := session.Diagnostics()
+	if diagnostics != session.Diagnostics() {
+		t.Fatal("diagnostics handle changed")
+	}
+	if err := diagnostics.SetLogLevel("debug"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.StartPacketCapture(2, 24); !errors.Is(err, engine.ErrBusy) {
-		t.Fatalf("duplicate capture: %v", err)
+	if err := diagnostics.ConfigureCapture(0, 2, 24); err != nil {
+		t.Fatal(err)
 	}
+	var snapshot diagnosticsSnapshot
+	if err := json.Unmarshal([]byte(diagnostics.SnapshotJSON()), &snapshot); err != nil || snapshot.EngineGeneration < 1 || snapshot.LogLevel != "debug" {
+		t.Fatalf("snapshot: %#v, %v", snapshot, err)
+	}
+	generation := snapshot.EngineGeneration
 	packet := []byte{0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 1, 198, 51, 100, 2, 1, 2, 3, 4, 0, 8, 0, 0}
 	for i := byte(0); i < 3; i++ {
 		packet[15] = i + 1
@@ -93,13 +101,13 @@ func TestPacketCaptureRetainsOriginalBytesAndFencesNetworkEpoch(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitState(t, session, "offline")
-	if got := capture.Stats(); got.Active || got.Seen != 3 || got.Lost != 1 || got.Truncated != 3 || got.Pending != 2 {
-		t.Fatalf("stats: %+v", got)
+	if err := json.Unmarshal([]byte(diagnostics.SnapshotJSON()), &snapshot); err != nil || snapshot.Packets.Active || snapshot.Packets.Seen != 3 || snapshot.Packets.Lost != 1 || snapshot.Packets.Truncated != 3 || snapshot.Packets.Pending != 2 {
+		t.Fatalf("packet snapshot: %#v, %v", snapshot.Packets, err)
 	}
-	if chunk, err := capture.DrainPCAPNG(0); chunk != nil || !errors.Is(err, engine.ErrConfig) {
+	if chunk, err := diagnostics.DrainPCAPNG(generation, 0); chunk != nil || !errors.Is(err, engine.ErrConfig) {
 		t.Fatalf("invalid drain: %v, %v", chunk, err)
 	}
-	chunk, err := capture.DrainPCAPNG(2)
+	chunk, err := diagnostics.DrainPCAPNG(generation, 2)
 	if err != nil || chunk == nil {
 		t.Fatalf("drain: %v, %v", chunk, err)
 	}
@@ -124,7 +132,26 @@ func TestPacketCaptureRetainsOriginalBytesAndFencesNetworkEpoch(t *testing.T) {
 	if len(packets) != 2 || packets[0][15] != 2 || !bytes.Equal(packets[1], packet[:24]) {
 		t.Fatal("packet order or original bytes changed")
 	}
-	if chunk, err := capture.DrainPCAPNG(2); err != nil || chunk == nil || len(chunk.Data) != 0 {
-		t.Fatal("second drain was not empty")
+	if err := session.UpdateNetwork(2, testLink{}); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, session, "running")
+	if err := diagnostics.ConfigureCapture(0, 1, 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := diagnostics.ConfigureCapture(1, 0, 0); !errors.Is(err, engine.ErrUnsupported) {
+		t.Fatalf("unsupported flow capture: %v", err)
+	}
+	if _, err := diagnostics.DrainPCAPNG(generation, 1); !errors.Is(err, engine.ErrNoNetwork) {
+		t.Fatalf("stale capture drain: %v", err)
+	}
+	if events, err := diagnostics.ReadEventsJSON(0, 512); err != nil || !bytes.Contains([]byte(events), []byte("recovering")) {
+		t.Fatalf("events: %q, %v", events, err)
+	}
+	if err := session.Stop(1000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := diagnostics.ReadEventsJSON(0, 1); err != nil {
+		t.Fatalf("events after stop: %v", err)
 	}
 }

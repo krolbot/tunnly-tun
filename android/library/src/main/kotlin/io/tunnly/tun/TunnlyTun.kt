@@ -14,8 +14,7 @@ import io.tunnly.tun.nativebridge.mobile.Probe
 import io.tunnly.tun.nativebridge.mobile.Profile
 import io.tunnly.tun.nativebridge.mobile.Replacement
 import io.tunnly.tun.nativebridge.mobile.Session
-import io.tunnly.tun.nativebridge.mobile.FlowCapture as NativeFlowCapture
-import io.tunnly.tun.nativebridge.mobile.PacketCapture as NativePacketCapture
+import io.tunnly.tun.nativebridge.mobile.Diagnostics as NativeDiagnostics
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -158,13 +157,8 @@ class TunnelSession internal constructor(private val native: Session) {
     fun probe(tag: String, url: String, expectedStatus: Int = 204, timeoutMs: Long = 3_000): LatencyProbe =
         nativeCall { LatencyProbe(native.newProbe(tag, url, expectedStatus.toLong(), timeoutMs)) }
 
-    /** Captures newly observed Xray flows. Stopping observation does not stop traffic. */
-    fun startFlowCapture(maxFlows: Int = 1024): FlowCapture =
-        nativeCall { FlowCapture(native.startFlowCapture(maxFlows.toLong())) }
-
-    /** Explicitly enables raw packet capture for this engine generation. */
-    fun startPacketCapture(maxPackets: Int = 512, snapLength: Int = 1500): PacketCapture =
-        nativeCall { PacketCapture(native.startPacketCapture(maxPackets.toLong(), snapLength.toLong())) }
+    /** Retains the session's diagnostics after stop; never writes or uploads them. */
+    val diagnostics: TunnelDiagnostics = TunnelDiagnostics(native.diagnostics())
 
     fun startAuto(balancer: String, url: String, expectedStatus: Int = 204) {
         nativeCall { native.startAuto(balancer, url, expectedStatus.toLong()) }
@@ -210,31 +204,28 @@ class LatencyProbe internal constructor(private val native: Probe) {
     fun awaitLatencyMs(): Long = nativeCall { native.awaitResult().latencyMs }
 }
 
-class FlowCapture internal constructor(private val native: NativeFlowCapture) {
-    fun stop() { native.stop() }
-    fun closeFlow(id: Long): Boolean = native.closeFlow(id)
-    /** Contains unredacted observations. Do not copy it to ordinary logs. */
-    fun snapshotJson(): String = native.snapshotJSON()
+enum class DiagnosticLogLevel(internal val wireName: String) {
+    OFF("off"), ERROR("error"), WARNING("warning"), INFO("info"), DEBUG("debug"),
 }
 
-data class PacketCaptureStats(
-    val generation: Long,
-    val seen: Long,
-    val truncated: Long,
-    val lost: Long,
-    val pending: Long,
-    val active: Boolean,
-)
+class TunnelDiagnostics internal constructor(private val native: NativeDiagnostics) {
+    fun setLogLevel(level: DiagnosticLogLevel) { nativeCall { native.setLogLevel(level.wireName) } }
 
-class PacketCapture internal constructor(private val native: NativePacketCapture) {
-    fun stop() { native.stop() }
-    fun discard() { native.discard() }
-    fun stats(): PacketCaptureStats = native.stats().let {
-        PacketCaptureStats(it.generation, it.seen, it.truncated, it.lost, it.pending, it.active)
+    /** Zero disables the corresponding capture. Capture is scoped to the current engine. */
+    fun configureCapture(maxFlows: Int = 0, maxPackets: Int = 0, snapLength: Int = 0) {
+        nativeCall { native.configureCapture(maxFlows.toLong(), maxPackets.toLong(), snapLength.toLong()) }
     }
-    /** Returns one complete PCAPNG file in memory, or empty bytes if no packets were retained. */
-    fun drainPcapng(maxPackets: Int = 256): ByteArray =
-        nativeCall { native.drainPCAPNG(maxPackets.toLong()).data ?: ByteArray(0) }
+
+    /** Both JSON views may contain sensitive local observations. */
+    fun snapshotJson(): String = native.snapshotJSON()
+    fun readEventsJson(after: Long = 0, limit: Int = 128): String =
+        nativeCall { native.readEventsJSON(after, limit.toLong()) }
+
+    fun closeFlow(generation: Long, id: Long): Boolean = native.closeFlow(generation, id)
+
+    /** Returns a complete PCAPNG section, or empty bytes if nothing is pending. */
+    fun drainPcapng(generation: Long, maxPackets: Int = 256): ByteArray =
+        nativeCall { native.drainPCAPNG(generation, maxPackets.toLong()).data ?: ByteArray(0) }
 }
 
 /** Socket binding and DNS for a single physical [Network]. */

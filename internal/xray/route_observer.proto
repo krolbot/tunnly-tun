@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+syntax = "proto3";
+
+package tunnly.xray;
+option go_package = "github.com/krolbot/tunnly-tun/internal/xray";
+
+// Internal Xray feature configuration. The payload is a stock router.Config.
+message ObservedRouterConfig {
+  bytes router = 1;
+}

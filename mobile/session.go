@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/krolbot/tunnly-tun/internal/awg"
+	sessiondiagnostics "github.com/krolbot/tunnly-tun/internal/diagnostics"
 	"github.com/krolbot/tunnly-tun/internal/engine"
 	"github.com/krolbot/tunnly-tun/internal/xray"
 )
@@ -164,7 +165,7 @@ type attempt struct {
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 	runtime engine.Runtime
-	packets atomic.Pointer[PacketCapture]
+	packets atomic.Pointer[packetCapture]
 }
 type phase string
 
@@ -206,6 +207,7 @@ type Session struct {
 	manual      bool
 	replacement *replacement
 	traffic     *packetTraffic
+	diagnostics *Diagnostics
 }
 
 // Start accepts a nil link to wait offline for the first physical network.
@@ -222,6 +224,8 @@ func start(p *Profile, mtu int, link Link, open func() (engine.Port, error), rel
 		return nil, engine.ErrConfig
 	}
 	s := &Session{profile: p, mtu: mtu, link: link, open: open, release: release, changed: make(chan struct{}), signal: make(chan struct{}, 1), done: make(chan struct{}), state: sessionState{Status: starting}}
+	s.diagnostics = newDiagnostics(s)
+	s.diagnostics.journal.Record(0, 0, "session", "info", "lifecycle", "started")
 	if link == nil {
 		s.state.Status, s.state.Error = offline, code(engine.ErrNoNetwork)
 	}
@@ -248,6 +252,10 @@ func (s *Session) State() string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+// Diagnostics returns the session's immutable diagnostics handle. It remains
+// valid after Stop so retained events and packet capture can be read.
+func (s *Session) Diagnostics() *Diagnostics { return s.diagnostics }
 
 // UpdateNetwork invalidates the old route immediately; observe asynchronous recovery in State.
 func (s *Session) UpdateNetwork(epoch int64, link Link) error {
@@ -300,6 +308,7 @@ func (s *Session) invalidateLocked(status phase) {
 	s.state.Epoch = s.epoch
 	s.state.Selected = ""
 	s.state.AutoStatus = ""
+	s.recordStateLocked(status, nil)
 	select {
 	case s.signal <- struct{}{}:
 	default:
@@ -310,7 +319,26 @@ func (s *Session) notifyLocked() { close(s.changed); s.changed = make(chan struc
 func (s *Session) publishLocked(status phase, err error) {
 	s.state.Status = status
 	s.state.Error = code(err)
+	s.recordStateLocked(status, err)
 	s.notifyLocked()
+}
+func (s *Session) recordStateLocked(status phase, err error) {
+	if s.diagnostics == nil {
+		return
+	}
+	message := string(status)
+	level := "info"
+	if status == stopping {
+		message = "cancel requested"
+	}
+	if value := code(err); value != "" {
+		message += ": " + value
+		level = "warning"
+	}
+	if status == failed {
+		level = "error"
+	}
+	s.diagnostics.journal.Record(s.state.Engine, s.epoch, "session", level, "lifecycle", message)
 }
 
 func (s *Session) run() {
@@ -355,16 +383,22 @@ func (s *Session) run() {
 			<-s.signal
 			continue
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		a := &attempt{ctx: ctx, cancel: cancel}
 		transaction := s.replacement
 		profile := s.profile
 		tryingCandidate := transaction != nil && transaction.candidateError == ""
 		if tryingCandidate {
 			profile = transaction.profile
 		}
-		s.current = a
 		s.state.Engine++
+		generation := s.state.Engine
+		base, cancel := context.WithCancel(context.Background())
+		engineName := "xray"
+		if profile.awg {
+			engineName = "awg"
+		}
+		ctx := sessiondiagnostics.WithEmitter(base, &s.diagnostics.journal, generation, epoch, engineName)
+		a := &attempt{ctx: ctx, cancel: cancel}
+		s.current = a
 		traffic := &packetTraffic{}
 		s.traffic = traffic
 		s.publishLocked(starting, nil)
@@ -435,6 +469,9 @@ func (s *Session) run() {
 		}
 		s.mu.Lock()
 		s.current = nil
+		if s.diagnostics.flowGeneration == generation && s.diagnostics.flow != nil {
+			s.diagnostics.flow.Close()
+		}
 		if cleanup != nil || errors.Is(err, engine.ErrUnconfirmed) {
 			s.closing = true
 			s.publishLocked(failed, engine.ErrUnconfirmed)

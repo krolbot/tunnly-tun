@@ -15,6 +15,7 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+	"github.com/krolbot/tunnly-tun/internal/diagnostics"
 	"github.com/krolbot/tunnly-tun/internal/engine"
 )
 
@@ -46,7 +47,7 @@ func (p *Profile) start(ctx context.Context, port engine.Port, underlay engine.U
 		bind.candidates = candidates
 	}
 	adapter := &portTUN{port: port, mtu: mtu, events: make(chan tun.Event)}
-	dev := device.NewDevice(adapter, bind, &device.Logger{Verbosef: device.DiscardLogf, Errorf: device.DiscardLogf})
+	dev := device.NewDevice(adapter, bind, nativeLogger(ctx))
 	runtime := &Runtime{device: dev, port: adapter, bind: bind}
 	if err := dev.IpcSet(uapi); err != nil {
 		return runtime.startFailure(fmt.Errorf("%w: %w", engine.ErrConfig, err))
@@ -58,6 +59,21 @@ func (p *Profile) start(ctx context.Context, port engine.Port, underlay engine.U
 		return runtime.startFailure(fmt.Errorf("%w: %w", engine.ErrStart, err))
 	}
 	return runtime, nil
+}
+
+func nativeLogger(ctx context.Context) *device.Logger {
+	emitter := diagnostics.FromContext(ctx)
+	emit := func(level, format string, args ...any) {
+		// UAPI and peer log arguments can contain key material; retain only static messages.
+		if len(args) != 0 || strings.Contains(format, "%") || !emitter.Enabled(level) {
+			return
+		}
+		emitter.Emit(level, "native", format)
+	}
+	return &device.Logger{
+		Verbosef: func(format string, args ...any) { emit("debug", format, args...) },
+		Errorf:   func(format string, args ...any) { emit("error", format, args...) },
+	}
 }
 
 func startContextError(err error) error {

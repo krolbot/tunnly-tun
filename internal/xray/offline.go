@@ -59,6 +59,9 @@ func startOffline(ctx context.Context, profile *Profile, underlay engine.Underla
 	if err != nil {
 		return runtime.startFailure(configError("Xray configuration"))
 	}
+	if err := configureLogging(config); err != nil {
+		return runtime.startFailure(err)
+	}
 	if err := prepareManagedTransports(config, true); err != nil {
 		return runtime.startFailure(err)
 	}

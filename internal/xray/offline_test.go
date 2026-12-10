@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/krolbot/tunnly-tun/internal/diagnostics"
 	"github.com/krolbot/tunnly-tun/internal/engine"
 )
 
@@ -55,7 +56,10 @@ func testMeasureOfflineHTTPS(t *testing.T) {
 		t.Fatal(err)
 	}
 	underlay := &testUnderlay{}
-	latency, err := Measure(context.Background(), profile, underlay, server.URL, http.StatusNoContent, "direct")
+	var journal diagnostics.Journal
+	journal.SetLevel("debug")
+	ctx := diagnostics.WithEmitter(context.Background(), &journal, 3, 5, "xray")
+	latency, err := Measure(ctx, profile, underlay, server.URL, http.StatusNoContent, "direct")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,6 +74,9 @@ func testMeasureOfflineHTTPS(t *testing.T) {
 	}
 	if owner.Load() != nil {
 		t.Fatal("measurement did not tear down its Xray runtime")
+	}
+	if !journalHas(journal.Read(0, 512).Events, "Logger started") {
+		t.Fatal("offline Xray startup was not emitted to the journal")
 	}
 
 	if _, err := Measure(context.Background(), profile, underlay, server.URL, http.StatusNoContent, "absent"); !errors.Is(err, engine.ErrNoCandidate) {
