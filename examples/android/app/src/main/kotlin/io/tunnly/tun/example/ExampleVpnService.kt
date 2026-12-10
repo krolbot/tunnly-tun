@@ -7,10 +7,13 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.InetAddresses
+import android.net.IpPrefix
+import android.net.LinkAddress
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.RouteInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -25,6 +28,7 @@ import io.tunnly.tun.TunnlyTun
 import io.tunnly.tun.TunnelException
 import io.tunnly.tun.TunnelNetworkPlan
 import io.tunnly.tun.TunnelSession
+import java.net.InetAddress
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import org.json.JSONArray
@@ -39,22 +43,21 @@ class ExampleVpnService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
     private var activePlan: TunnelNetworkPlan? = null
     private var physicalNetwork: Network? = null
-    private val availableNetworks = linkedMapOf<Network, LinkProperties>()
+    private var physicalLink: PhysicalLink? = null
+    private val availableNetworks = linkedMapOf<Network, PhysicalLink>()
     private var epoch = 0L
     private var profileReplacementPending = false
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = enqueue {
             if (network != physicalNetwork && network !in availableNetworks) return@enqueue
-            val next = selectNetwork()
-            if (next != physicalNetwork) useNetwork(next)
+            useNetwork(selectNetwork())
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
             enqueue {
-                val changed = availableNetworks.put(network, linkProperties) != linkProperties
-                val next = selectNetwork()
-                if (next != physicalNetwork || (next == network && changed)) useNetwork(next)
+                availableNetworks[network] = PhysicalLink.from(linkProperties)
+                useNetwork(selectNetwork())
             }
 
         override fun onLost(network: Network) = enqueue {
@@ -126,6 +129,7 @@ class ExampleVpnService : VpnService() {
             }
             val network = selectNetwork()
             physicalNetwork = network
+            physicalLink = linkFor(network)
             val descriptor = establish(plan, network)
             tun = descriptor
             nativeSession = TunnlyTun.start(profile, descriptor, plan.mtu, network?.let { AndroidLink(this, it) })
@@ -222,15 +226,53 @@ class ExampleVpnService : VpnService() {
     }
 
     private fun useNetwork(network: Network?) {
-        physicalNetwork = network
-        val session = nativeSession ?: return
+        val link = linkFor(network)
+        if (network == physicalNetwork && link == physicalLink) return
+        val session = nativeSession
         try {
-            session.updateNetwork(++epoch, network?.let { AndroidLink(this, it) })
+            session?.updateNetwork(++epoch, network?.let { AndroidLink(this, it) })
         } catch (error: TunnelException) {
             android.util.Log.w(CHANNEL_ID, error.code.name)
             return
         }
-        setUnderlyingNetworks(network?.let { arrayOf(it) } ?: emptyArray())
+        val networkChanged = network != physicalNetwork
+        physicalNetwork = network
+        physicalLink = link
+        if (session != null && networkChanged) {
+            setUnderlyingNetworks(network?.let { arrayOf(it) } ?: emptyArray())
+        }
+    }
+
+    private fun linkFor(network: Network?): PhysicalLink? = network?.let {
+        availableNetworks[it] ?: connectivity.getLinkProperties(it)?.let(PhysicalLink::from)
+    }
+
+    // LinkProperties.equals also sees resolver validation bookkeeping and proxy/portal metadata.
+    // DnsResolver owns that validation; only changes to the effective path or DNS policy restart the engine.
+    private data class PhysicalLink(
+        val interfaceName: String?,
+        val addresses: Set<LinkAddress>,
+        val routes: Set<RouteInfo>,
+        val mtu: Int,
+        val nat64Prefix: IpPrefix?,
+        val dnsServers: List<InetAddress>,
+        val searchDomains: String?,
+        val privateDnsActive: Boolean,
+        val privateDnsServerName: String?,
+    ) {
+        companion object {
+            fun from(link: LinkProperties) = PhysicalLink(
+                interfaceName = link.interfaceName,
+                addresses = link.linkAddresses.toSet(),
+                routes = link.routes.toSet(),
+                mtu = link.mtu,
+                nat64Prefix = link.nat64Prefix,
+                dnsServers = link.dnsServers.toList(),
+                searchDomains = link.domains,
+                privateDnsActive = link.isPrivateDnsActive,
+                privateDnsServerName = link.privateDnsServerName,
+            )
+        }
     }
 
     private fun tryCloseSession(report: (String) -> Unit = {}): Boolean {
