@@ -11,9 +11,26 @@ import (
 
 	"github.com/krolbot/tunnly-tun/internal/engine"
 	"github.com/krolbot/tunnly-tun/internal/flowtrace"
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/transport/pipe"
 )
+
+func TestTracedWriterPreservesXrayShutdown(t *testing.T) {
+	for _, shutdown := range []func(any) error{common.Close, common.Interrupt} {
+		reader, writer := pipe.New()
+		if err := shutdown(tracedWriter{Writer: writer}); err != nil {
+			t.Fatal(err)
+		}
+		data, err := reader.ReadMultiBufferTimeout(25 * time.Millisecond)
+		buf.ReleaseMulti(data)
+		if err == nil || errors.Is(err, buf.ErrReadTimeout) {
+			t.Fatalf("shutdown did not reach underlying writer: %v", err)
+		}
+	}
+}
 
 func TestFlowTraceLifecycle(t *testing.T) {
 	profile, err := Prepare(packetProfile("127.0.0.1:53"), "")

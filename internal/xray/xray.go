@@ -918,6 +918,9 @@ type tracedWriter struct {
 	flow *flowtrace.Handle
 }
 
+func (w tracedWriter) Close() error { return common.Close(w.Writer) }
+func (w tracedWriter) Interrupt()   { _ = common.Interrupt(w.Writer) }
+
 func (w tracedWriter) WriteMultiBuffer(content buf.MultiBuffer) error {
 	n := int64(content.Len())
 	if err := w.Writer.WriteMultiBuffer(content); err != nil {
