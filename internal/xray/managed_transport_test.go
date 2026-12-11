@@ -94,7 +94,7 @@ func nativeManagedProfile(t *testing.T, host netip.Addr, network, settings, serv
 	t.Cleanup(func() { _ = instance.Close() })
 	tlsOptions := `"alpn":["h2"]`
 	if network == "splithttp" {
-		tlsOptions = `"alpn":["h2","http/1.1"],"fingerprint":"chrome"`
+		tlsOptions = `"alpn":["h3","h2","http/1.1"],"fingerprint":"firefox"`
 	}
 	client := fmt.Sprintf(`{"dns":{"servers":["192.0.2.53"]},"inbounds":[{"protocol":"tun","tag":"tun","settings":{"gateway":["10.0.0.1"]}}],"outbounds":[{"protocol":"blackhole","tag":"fail-closed"},{"tag":"protected","protocol":"vless","settings":{"address":"gateway.invalid","port":%d,"id":%q,"encryption":"none"},"streamSettings":{"network":%q,"security":"tls",%q:%s,"tlsSettings":{"serverName":"gateway.invalid",%s,"certificates":[{"usage":"verify","certificate":%s}]}}}],"routing":{"rules":[{"type":"field","inboundTag":["tun"],"outboundTag":"protected"}]}}`, port, id, network, network+"Settings", settings, tlsOptions, certificate)
 	profile, err := Prepare(client, "")

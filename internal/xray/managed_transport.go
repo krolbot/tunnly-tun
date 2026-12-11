@@ -287,13 +287,16 @@ func managedH2ALPN(protocols []string, xhttp bool) bool {
 	if len(protocols) == 0 {
 		return true
 	}
-	var h2, h1 bool
+	var h2, h1, h3 bool
 	for _, protocol := range protocols {
 		switch {
 		case protocol == "h2" && !h2:
 			h2 = true
 		case protocol == "http/1.1" && xhttp && !h1:
 			h1 = true
+		case protocol == "h3" && xhttp && !h3:
+			// Xray treats mixed ALPN as HTTP/2; h3 alone still requires QUIC.
+			h3 = true
 		default:
 			return false
 		}
