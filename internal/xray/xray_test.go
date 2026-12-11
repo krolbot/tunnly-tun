@@ -432,6 +432,54 @@ func TestXrayRoutedDNS(t *testing.T) {
 	}
 }
 
+func TestXrayRoutedDNSWithStaticBootstrap(t *testing.T) {
+	listener, err := net.ListenTCP("tcp4", net.TCPAddrFromAddrPort(netip.AddrPortFrom(testHostAddress(t), 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	const resolver, domain = "resolver.invalid", "request.invalid"
+	want := [4]byte{198, 51, 100, 17}
+	go func() {
+		conn, err := listener.AcceptTCP()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+		var size uint16
+		if binary.Read(conn, binary.BigEndian, &size) != nil {
+			return
+		}
+		wire := make([]byte, size)
+		var msg dnsmessage.Message
+		if _, err = io.ReadFull(conn, wire); err != nil || msg.Unpack(wire) != nil || len(msg.Questions) != 1 || msg.Questions[0].Name.String() != domain+"." {
+			return
+		}
+		msg.Response = true
+		msg.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: msg.Questions[0].Name, Class: dnsmessage.ClassINET, TTL: 30}, Body: &dnsmessage.AResource{A: want}}}
+		if response, err := msg.Pack(); err == nil {
+			_, _ = conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(response))), response...))
+		}
+	}()
+	addr := listener.Addr().(*net.TCPAddr).AddrPort()
+	raw := strings.Replace(packetProfile(addr.String()), `"servers":["192.0.2.53"]`, fmt.Sprintf(`"servers":["tcp://%s:%d"],"hosts":{"%s":[%q]},"tag":"test-dns"`, resolver, addr.Port(), resolver, addr.Addr()), 1)
+	raw = strings.Replace(raw, `"rules":[`, `"rules":[{"type":"field","inboundTag":["test-dns"],"domain":["full:resolver.invalid"],"outboundTag":"packet-a"},`, 1)
+	p, err := Prepare(raw, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := p.Start(context.Background(), newPacketTestPort(), &testUnderlay{}, 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	ips, _, err := r.instance.GetFeature(dns.ClientType()).(dns.Client).LookupIP(domain, dns.IPOption{IPv4Enable: true})
+	if err != nil || len(ips) != 1 || !bytes.Equal(ips[0].To4(), want[:]) {
+		t.Fatalf("routed DNS response: %v, %v", ips, err)
+	}
+}
+
 func udpEcho(t *testing.T, address netip.Addr, label string) netip.AddrPort {
 	t.Helper()
 	socket, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(address, 0)))

@@ -413,7 +413,10 @@ func validateManagedRawSettings(raw json.RawMessage, allowed map[string]bool, na
 }
 
 func validateDNS(value json.RawMessage) error {
-	var config struct{ Servers []json.RawMessage }
+	var config struct {
+		Servers []json.RawMessage
+		Hosts   map[string]json.RawMessage
+	}
 	if len(value) != 0 && json.Unmarshal(value, &config) != nil {
 		return configError("invalid DNS configuration")
 	}
@@ -432,15 +435,35 @@ func validateDNS(value json.RawMessage) error {
 		if literalDNSIP(address) || strings.EqualFold(address, "fakedns") {
 			continue
 		}
-		if u, err := url.Parse(address); err == nil && u.User == nil && literalDNSIP(u.Hostname()) {
+		if u, err := url.Parse(address); err == nil && u.User == nil && u.Hostname() != "" {
 			switch u.Scheme {
 			case "tcp", "https", "h2c": // These modes go through the Xray dispatcher.
-				continue
+				host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+				if literalDNSIP(host) || staticDNSIPs(config.Hosts[host]) {
+					continue
+				}
 			}
 		}
-		return unsupported("DNS requires a routed literal IP or FakeDNS")
+		return unsupported("DNS requires routed literal IPs, static bootstrap, or FakeDNS")
 	}
 	return nil
+}
+
+func staticDNSIPs(raw json.RawMessage) bool {
+	var single string
+	if json.Unmarshal(raw, &single) == nil {
+		return literalDNSIP(single)
+	}
+	var ips []string
+	if json.Unmarshal(raw, &ips) != nil || len(ips) == 0 {
+		return false
+	}
+	for _, ip := range ips {
+		if !literalDNSIP(ip) {
+			return false
+		}
+	}
+	return true
 }
 
 func literalDNSIP(value string) bool {
