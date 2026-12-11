@@ -21,12 +21,13 @@ Proxy outbounds require the default or `AsIs` `sockopt.domainStrategy`: a pre-re
 
 ### XHTTP and gRPC
 
-Use native `streamSettings` with `security: "tls"`. ALPN may be omitted or set to `["h2"]`; the peer must negotiate `h2`.
+Use native `streamSettings` with `security: "tls"`. The peer must negotiate `h2`, with no HTTP/1.1 or QUIC fallback.
 
-- **XHTTP:** `network: "xhttp"` (alias `splithttp`), with `host`, `path`, `headers`, and `mode` in `xhttpSettings` (alias `splithttpSettings`). Supported modes are `auto` (selects `packet-up`), `packet-up`, `stream-up`, and `stream-one`.
-- **gRPC:** `network: "grpc"`, with `serviceName` and optional `authority` and `multiMode` in `grpcSettings`. `serviceName` also accepts native custom paths. `authority` does not replace TLS `serverName`.
+- **XHTTP:** `network: "xhttp"` (alias `splithttp`), with `host`, `path`, `headers`, and `mode` in `xhttpSettings` (alias `splithttpSettings`). Supported modes are `auto` (selects `packet-up`), `packet-up`, `stream-up`, and `stream-one`. The adapter accepts Xray's request padding (up to 64 KiB), HTTP method, session and sequence placement, upload data placement, and `noGRPCHeader`. `extra` follows Xray precedence (its fields replace outer settings except `host`, `path`, and `mode`). XMUX uses the upstream pool selector and runtime-owned clients with profile-defined request, reuse, concurrency, connection, age and keepalive settings.
+- **XHTTP TLS:** ALPN may be omitted or specify `h2`, optionally with `http/1.1`. `chrome` and `firefox` use Xray's ClientHello presets, including the preset's ALPN offer. With either preset, explicit TLS version, cipher, curve or session-resumption overrides are rejected rather than ignored. An omitted fingerprint or `unsafe` uses Go TLS; this does not disable certificate checks.
+- **gRPC:** `network: "grpc"`, with `serviceName` and optional `authority` and `multiMode` in `grpcSettings`. `serviceName` also accepts native custom paths. `authority` does not replace TLS `serverName`. ALPN may be omitted or set to `["h2"]`; explicit fingerprints are not supported.
 
-This matrix does not include cleartext HTTP/2, HTTP/1.1, HTTP/3, REALITY, TLS fingerprints or ECH, XHTTP `extra`/`downloadSettings`/explicit `xmux`, gRPC keepalive/window overrides, or transport-specific socket overrides. Unsupported options fail during profile preparation, before any socket opens. The adapters use official Xray parsing and routing; only the transport client is SDK-owned.
+This matrix excludes cleartext HTTP/2, HTTP/1.1 and HTTP/3 traffic, REALITY and ECH, XHTTP `downloadSettings`, gRPC keepalive/window overrides, and transport-specific socket overrides. Unsupported options fail during profile preparation, before any socket opens. The adapters use official Xray parsing and routing; only the transport client is SDK-owned.
 
 `Profile.Plan()` is deliberately empty because Xray has no system interface addresses, routes, DNS, or MTU for the host to apply.
 

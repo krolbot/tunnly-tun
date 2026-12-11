@@ -11,12 +11,13 @@ import (
 	"net/url"
 	"strings"
 	"sync"
-
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
+	xraytls "github.com/xtls/xray-core/transport/internet/tls"
 	"golang.org/x/net/http2"
 )
 
@@ -34,10 +35,22 @@ func validateXHTTPSettings(cfg *splithttp.Config) error {
 	if cfg.DownloadSettings != nil {
 		return unsupported("XHTTP download settings")
 	}
-	// The native parser injects default XMUX settings even when absent.
-	// Explicit XMUX settings are rejected by the raw profile validator.
 	if cfg.NoSSEHeader || cfg.ScMaxBufferedPosts != 0 || len(cfg.H2Params) != 0 || cfg.ServerMaxHeaderBytes != 0 {
 		return unsupported("XHTTP server-only settings")
+	}
+	// Padding is built in memory on every request.
+	if pad := cfg.XPaddingBytes; pad != nil && (pad.From < 0 || pad.To < pad.From || pad.To > 64<<10) {
+		return unsupported("XHTTP padding range")
+	}
+	if mux := cfg.Xmux; mux != nil {
+		for _, limit := range []*splithttp.RangeConfig{mux.MaxConnections, mux.MaxConcurrency, mux.CMaxReuseTimes, mux.HMaxRequestTimes, mux.HMaxReusableSecs} {
+			if limit != nil && (limit.From < 0 || limit.To < limit.From) {
+				return unsupported("XHTTP XMUX range")
+			}
+		}
+		if mux.HKeepAlivePeriod < -1 || mux.HKeepAlivePeriod > int64((1<<63-1)/time.Second) {
+			return unsupported("XHTTP XMUX keepalive")
+		}
 	}
 	return nil
 }
@@ -47,8 +60,8 @@ type xhttpTransport struct {
 	dest xnet.Destination
 	url  url.URL
 
-	client    *http.Client
-	transport *http2.Transport
+	xmux    *splithttp.XmuxManager
+	clients map[*xhttpClient]struct{}
 
 	mu        sync.Mutex
 	conns     map[*xhttpConn]struct{}
@@ -57,21 +70,34 @@ type xhttpTransport struct {
 	closeOnce sync.Once
 }
 
-// newXHTTPTransport creates one runtime-owned HTTP/2 pool. dial must create
+// newXHTTPTransport owns all HTTP/2 pools for one runtime outbound. dial must create
 // the already protected raw TCP connection to dest; this transport never dials
 // names or addresses itself.
-func newXHTTPTransport(cfg *splithttp.Config, dest xnet.Destination, tlsConfig *tls.Config, dial func(context.Context) (net.Conn, error)) (*xhttpTransport, error) {
+func newXHTTPTransport(cfg *splithttp.Config, dest xnet.Destination, tlsConfig *tls.Config, dial func(context.Context) (net.Conn, error), fingerprint string) (*xhttpTransport, error) {
 	if err := validateXHTTPSettings(cfg); err != nil {
 		return nil, err
 	}
 	if tlsConfig == nil || dial == nil || dest.Network != xnet.Network_TCP || dest.Address == nil || dest.Port == 0 {
 		return nil, unsupported("XHTTP requires TLS over TCP")
 	}
-	if len(tlsConfig.NextProtos) != 0 && (len(tlsConfig.NextProtos) != 1 || tlsConfig.NextProtos[0] != "h2") {
+	if !managedH2ALPN(tlsConfig.NextProtos, true) {
 		return nil, unsupported("XHTTP requires HTTP/2 ALPN")
 	}
 	tlsConfig = tlsConfig.Clone()
-	tlsConfig.NextProtos = []string{"h2"}
+	if len(tlsConfig.NextProtos) == 0 {
+		tlsConfig.NextProtos = []string{"h2"}
+	}
+	if !supportedXHTTPFingerprint(fingerprint) {
+		return nil, unsupported("TLS fingerprint")
+	}
+	tlsClient := func(raw net.Conn) net.Conn { return xraytls.Client(raw, tlsConfig) }
+	if fingerprint != "" && fingerprint != "unsafe" {
+		preset := xraytls.GetFingerprint(fingerprint)
+		if preset == nil {
+			return nil, unsupported("TLS fingerprint")
+		}
+		tlsClient = func(raw net.Conn) net.Conn { return xraytls.UClient(raw, tlsConfig, preset) }
+	}
 
 	host := cfg.Host
 	if host == "" {
@@ -84,17 +110,57 @@ func newXHTTPTransport(cfg *splithttp.Config, dest xnet.Destination, tlsConfig *
 		host = "[" + host + "]"
 	}
 	u := url.URL{Scheme: "https", Host: host, Path: cfg.GetNormalizedPath(), RawQuery: cfg.GetNormalizedQuery()}
-	transport := &http2.Transport{
-		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
-			return dialH2TLS(ctx, tlsConfig, dial)
-		},
-		IdleConnTimeout: 90 * time.Second,
+	t := &xhttpTransport{cfg: cfg, dest: dest, url: u, clients: make(map[*xhttpClient]struct{}), conns: make(map[*xhttpConn]struct{})}
+	muxConfig := cfg.Xmux
+	if muxConfig == nil {
+		muxConfig = &splithttp.XmuxConfig{}
 	}
-	return &xhttpTransport{
-		cfg: cfg, dest: dest, url: u, transport: transport,
-		client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		conns:  make(map[*xhttpConn]struct{}),
-	}, nil
+	keepalive := xnet.ChromeH2KeepAlivePeriod
+	if muxConfig.HKeepAlivePeriod != 0 {
+		keepalive = max(0, time.Duration(muxConfig.HKeepAlivePeriod)*time.Second)
+	}
+	t.xmux = splithttp.NewXmuxManager(*muxConfig, func() splithttp.XmuxConn {
+		// The manager calls this only under t.mu.
+		for client := range t.clients {
+			if client.IsClosed() {
+				delete(t.clients, client)
+			}
+		}
+		client := &xhttpClient{}
+		transport := &http2.Transport{
+			DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
+				if client.IsClosed() {
+					return nil, net.ErrClosed
+				}
+				conn, err := dialH2TLSClient(ctx, dial, tlsClient)
+				if err == nil && client.IsClosed() {
+					_ = conn.Close()
+					return nil, net.ErrClosed
+				}
+				return conn, err
+			},
+			IdleConnTimeout: 90 * time.Second,
+			ReadIdleTimeout: keepalive,
+		}
+		client.http = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		t.clients[client] = struct{}{}
+		return client
+	})
+	return t, nil
+}
+
+type xhttpClient struct {
+	http   *http.Client
+	closed atomic.Bool
+}
+
+func (c *xhttpClient) IsClosed() bool { return c.closed.Load() }
+
+func (c *xhttpClient) Close() error {
+	if c.closed.CompareAndSwap(false, true) {
+		c.http.CloseIdleConnections()
+	}
+	return nil
 }
 
 func (t *xhttpTransport) Dial(ctx context.Context) (net.Conn, error) {
@@ -112,6 +178,10 @@ func (t *xhttpTransport) Dial(ctx context.Context) (net.Conn, error) {
 		mode = "packet-up"
 	}
 	conn := &xhttpConn{transport: t, ctx: connCtx, cancel: cancel, remote: xhttpAddr(t.dest.String()), reader: &xhttpDelayedReader{ready: make(chan struct{})}}
+	conn.initialPool = t.xmux.GetXmuxClient(connCtx)
+	conn.initialPool.AddRunning()
+	conn.initialPool.LeftRequests.Add(-1)
+	conn.uploadPool = conn.initialPool
 	if mode != "stream-one" {
 		conn.session = t.cfg.GenerateSessionID()
 	}
@@ -152,7 +222,11 @@ func (t *xhttpTransport) Close() error {
 			_ = conn.Close()
 		}
 		t.workers.Wait()
-		t.transport.CloseIdleConnections()
+		for client := range t.clients {
+			_ = client.Close()
+		}
+		t.clients = nil
+		t.xmux = nil
 	})
 	return nil
 }
@@ -160,13 +234,19 @@ func (t *xhttpTransport) Close() error {
 func (t *xhttpTransport) remove(conn *xhttpConn) {
 	t.mu.Lock()
 	delete(t.conns, conn)
+	conn.initialPool.DoneRunning()
+	if conn.uploadPool != conn.initialPool {
+		conn.uploadPool.DoneRunning()
+	}
 	t.mu.Unlock()
 }
 
 type xhttpConn struct {
-	transport *xhttpTransport
-	ctx       context.Context
-	cancel    context.CancelFunc
+	transport   *xhttpTransport
+	ctx         context.Context
+	cancel      context.CancelFunc
+	initialPool *splithttp.XmuxClient
+	uploadPool  *splithttp.XmuxClient // under transport.mu
 
 	writeMu sync.Mutex
 	reader  *xhttpDelayedReader
@@ -178,12 +258,35 @@ type xhttpConn struct {
 	once    sync.Once
 }
 
+// Keep the initial pool leased for the downstream response. Packet writes
+// rotate their upload pool only between requests; they are serialized by writeMu.
+func (c *xhttpConn) doUpload(req *http.Request) (*http.Response, error) {
+	t := c.transport
+	t.mu.Lock()
+	if t.closed || c.ctx.Err() != nil {
+		t.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	pool := c.uploadPool
+	if pool.XmuxConn.IsClosed() || pool.LeftRequests.Load() <= 0 || (!pool.UnreusableAt.IsZero() && !time.Now().Before(pool.UnreusableAt)) {
+		if pool != c.initialPool {
+			pool.DoneRunning()
+		}
+		pool = t.xmux.GetXmuxClient(c.ctx)
+		pool.AddRunning()
+		c.uploadPool = pool
+	}
+	pool.LeftRequests.Add(-1)
+	t.mu.Unlock()
+	return pool.XmuxConn.(*xhttpClient).http.Do(req)
+}
+
 func (c *xhttpConn) openResponse(method string, body io.Reader) {
 	req, err := http.NewRequestWithContext(c.ctx, method, c.transport.url.String(), body)
 	if err == nil {
 		c.transport.cfg.FillStreamRequest(req, c.session, "")
 		var resp *http.Response
-		resp, err = c.transport.client.Do(req)
+		resp, err = c.initialPool.XmuxConn.(*xhttpClient).http.Do(req)
 		if err == nil {
 			if resp.StatusCode == http.StatusOK && c.reader.set(resp.Body, nil) {
 				return
@@ -200,7 +303,7 @@ func (c *xhttpConn) openUpload(body *io.PipeReader) {
 	req, err := http.NewRequestWithContext(c.ctx, c.transport.cfg.GetNormalizedUplinkHTTPMethod(), c.transport.url.String(), body)
 	if err == nil {
 		c.transport.cfg.FillStreamRequest(req, c.session, "")
-		resp, requestErr := c.transport.client.Do(req)
+		resp, requestErr := c.doUpload(req)
 		if requestErr == nil {
 			if resp.StatusCode == http.StatusOK {
 				_, _ = io.Copy(io.Discard, resp.Body)
@@ -215,6 +318,15 @@ func (c *xhttpConn) openUpload(body *io.PipeReader) {
 func (c *xhttpConn) postPacket(data []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	t := c.transport
+	t.mu.Lock()
+	if t.closed || c.ctx.Err() != nil {
+		t.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	t.workers.Add(1)
+	t.mu.Unlock()
+	defer t.workers.Done()
 	limit := int(c.transport.cfg.GetNormalizedScMaxEachPostBytes().From)
 	written := 0
 	for written < len(data) {
@@ -237,7 +349,7 @@ func (c *xhttpConn) post(data []byte) error {
 		return err
 	}
 	c.seq++
-	resp, err := c.transport.client.Do(req)
+	resp, err := c.doUpload(req)
 	if err != nil {
 		return err
 	}

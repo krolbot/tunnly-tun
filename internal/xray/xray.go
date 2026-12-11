@@ -315,7 +315,7 @@ func validateManagedRawStream(network string, raw json.RawMessage) error {
 	if value := fields["finalmask"]; len(value) != 0 && string(value) != "null" {
 		return unsupported("transport masks require a separate underlay audit")
 	}
-	if err := validateManagedRawTLS(fields["tlssettings"]); err != nil {
+	if err := validateManagedRawTLS(fields["tlssettings"], network != "grpc"); err != nil {
 		return err
 	}
 	for _, forbidden := range []string{"tcpsettings", "rawsettings", "wssettings", "httpupgradesettings", "kcpsettings", "quicsettings", "hysteriaSettings", "masquesettings", "xdrivesettings"} {
@@ -345,7 +345,7 @@ func validateManagedRawStream(network string, raw json.RawMessage) error {
 		settings = fields["splithttpsettings"]
 	}
 	if len(settings) != 0 && string(settings) != "null" {
-		if err := validateManagedRawSettings(settings, map[string]bool{"host": true, "path": true, "mode": true, "headers": true}, "XHTTP"); err != nil {
+		if err := validateRawXHTTPSettings(settings, true); err != nil {
 			return err
 		}
 	}
@@ -361,7 +361,7 @@ func validateManagedRawStream(network string, raw json.RawMessage) error {
 	}
 }
 
-func validateManagedRawTLS(raw json.RawMessage) error {
+func validateManagedRawTLS(raw json.RawMessage, xhttp bool) error {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
@@ -376,7 +376,7 @@ func validateManagedRawTLS(raw json.RawMessage) error {
 			if json.Unmarshal(value, &fingerprint) != nil {
 				return configError("TLS fingerprint")
 			}
-			if fingerprint != "" {
+			if fingerprint != "" && (!xhttp || !supportedXHTTPFingerprint(strings.ToLower(fingerprint))) {
 				return unsupported("TLS fingerprint")
 			}
 		case "echsockopt":
@@ -386,11 +386,45 @@ func validateManagedRawTLS(raw json.RawMessage) error {
 			if json.Unmarshal(value, &protocols) != nil {
 				return configError("TLS ALPN")
 			}
-			for _, protocol := range protocols {
-				if protocol != "h2" {
-					return unsupported("managed transport TLS ALPN")
-				}
+			if !managedH2ALPN(protocols, xhttp) {
+				return unsupported("managed transport TLS ALPN")
 			}
+		}
+	}
+	return nil
+}
+
+func validateRawXHTTPSettings(raw json.RawMessage, outer bool) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return configError("XHTTP settings")
+	}
+	seen := make(map[string]bool, len(fields))
+	for name, value := range fields {
+		key := strings.ToLower(name)
+		if seen[key] {
+			return configError("ambiguous XHTTP settings")
+		}
+		seen[key] = true
+		switch key {
+		case "host", "path", "mode", "headers", "xpaddingbytes", "xpaddingobfsmode", "xpaddingkey", "xpaddingheader",
+			"xpaddingplacement", "xpaddingmethod", "uplinkhttpmethod", "sessionidplacement", "sessionidkey",
+			"seqplacement", "seqkey", "uplinkdataplacement", "uplinkdatakey", "uplinkchunksize", "nogrpcheader":
+			// These fields are implemented by Xray's request and session helpers.
+		case "xmux":
+			if err := validateManagedRawSettings(value, map[string]bool{"maxconcurrency": true, "maxconnections": true,
+				"cmaxreusetimes": true, "hmaxrequesttimes": true, "hmaxreusablesecs": true, "hkeepaliveperiod": true}, "XHTTP XMUX"); err != nil {
+				return err
+			}
+		case "extra":
+			if !outer {
+				return unsupported("nested XHTTP extra")
+			}
+			if err := validateRawXHTTPSettings(value, false); err != nil {
+				return err
+			}
+		default:
+			return unsupported("XHTTP option")
 		}
 	}
 	return nil
@@ -404,8 +438,14 @@ func validateManagedRawSettings(raw json.RawMessage, allowed map[string]bool, na
 	if json.Unmarshal(raw, &settings) != nil {
 		return configError(name + " settings")
 	}
+	seen := make(map[string]bool, len(settings))
 	for key := range settings {
-		if !allowed[strings.ToLower(key)] {
+		key = strings.ToLower(key)
+		if seen[key] {
+			return configError("ambiguous " + name + " settings")
+		}
+		seen[key] = true
+		if !allowed[key] {
 			return unsupported(name + " option")
 		}
 	}

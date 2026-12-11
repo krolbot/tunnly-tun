@@ -263,20 +263,51 @@ func managedTLS(settings *internet.MemoryStreamConfig, dest xnet.Destination) (*
 }
 
 func dialH2TLS(ctx context.Context, config *tls.Config, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	return dialH2TLSClient(ctx, dial, func(raw net.Conn) net.Conn { return xraytls.Client(raw, config) })
+}
+
+func dialH2TLSClient(ctx context.Context, dial func(context.Context) (net.Conn, error), client func(net.Conn) net.Conn) (net.Conn, error) {
 	conn, err := dial(ctx)
 	if err != nil {
 		return nil, err
 	}
-	secure := tls.Client(conn, config)
+	secure := client(conn).(xraytls.Interface)
 	if err := secure.HandshakeContext(ctx); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	if secure.ConnectionState().NegotiatedProtocol != "h2" {
+	if secure.NegotiatedProtocol() != "h2" {
 		_ = conn.Close()
 		return nil, errors.New("TLS peer did not negotiate h2")
 	}
 	return secure, nil
+}
+
+func managedH2ALPN(protocols []string, xhttp bool) bool {
+	if len(protocols) == 0 {
+		return true
+	}
+	var h2, h1 bool
+	for _, protocol := range protocols {
+		switch {
+		case protocol == "h2" && !h2:
+			h2 = true
+		case protocol == "http/1.1" && xhttp && !h1:
+			h1 = true
+		default:
+			return false
+		}
+	}
+	return h2
+}
+
+func supportedXHTTPFingerprint(name string) bool {
+	switch name {
+	case "", "unsafe", "chrome", "firefox":
+		return true
+	default:
+		return false
+	}
 }
 
 func managedXHTTPDial(ctx context.Context, dest xnet.Destination, settings *internet.MemoryStreamConfig) (stat.Connection, error) {
@@ -294,7 +325,7 @@ func managedXHTTPDial(ctx context.Context, dest xnet.Destination, settings *inte
 		if err != nil {
 			return nil, err
 		}
-		return newXHTTPTransport(config, dest, tlsConfig, runtime.transports.dial(dest))
+		return newXHTTPTransport(config, dest, tlsConfig, runtime.transports.dial(dest), xraytls.ConfigFromStreamSettings(settings).Fingerprint)
 	})
 	if err != nil {
 		return nil, err
@@ -345,7 +376,7 @@ func validateManagedSender(sender *proxyman.SenderConfig) (string, error) {
 	if tlsSettings == nil {
 		return "", unsupported("managed transport requires TLS")
 	}
-	if len(tlsSettings.NextProtocol) > 1 || (len(tlsSettings.NextProtocol) == 1 && tlsSettings.NextProtocol[0] != "h2") {
+	if !managedH2ALPN(tlsSettings.NextProtocol, protocol == "splithttp") {
 		return "", unsupported("managed transport TLS ALPN")
 	}
 	if tlsSettings.MasterKeyLog != "" && tlsSettings.MasterKeyLog != "none" {
@@ -356,6 +387,15 @@ func validateManagedSender(sender *proxyman.SenderConfig) (string, error) {
 	}
 	switch protocol {
 	case "splithttp":
+		fingerprint := tlsSettings.Fingerprint
+		if !supportedXHTTPFingerprint(fingerprint) {
+			return "", unsupported("TLS fingerprint")
+		}
+		// Xray's uTLS adapter does not carry these Go TLS settings across.
+		if fingerprint != "" && fingerprint != "unsafe" && (tlsSettings.MinVersion != "" || tlsSettings.MaxVersion != "" ||
+			tlsSettings.CipherSuites != "" || len(tlsSettings.CurvePreferences) != 0 || tlsSettings.EnableSessionResumption) {
+			return "", unsupported("explicit XHTTP TLS settings with a ClientHello preset")
+		}
 		config, ok := memory.ProtocolSettings.(*splithttp.Config)
 		if !ok {
 			return "", configError("XHTTP settings")

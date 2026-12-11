@@ -65,16 +65,16 @@ func TestXHTTPTransportTLSH2Modes(t *testing.T) {
 		t.Fatal(err)
 	}
 	roots.AddCert(parsed)
-	clientTLS := &tls.Config{RootCAs: roots, ServerName: "xhttp.test", MinVersion: tls.VersionTLS12}
+	clientTLS := &tls.Config{RootCAs: roots, ServerName: "xhttp.test", NextProtos: []string{"h2", "http/1.1"}}
 	destination := xnet.TCPDestination(xnet.LocalHostIP, port)
 
 	for _, mode := range []string{"auto", "packet-up", "stream-up", "stream-one"} {
 		t.Run(mode, func(t *testing.T) {
 			var dials atomic.Int32
-			transport, err := newXHTTPTransport(&splithttp.Config{Host: "xhttp.test", Path: "/xhttp", Mode: mode}, destination, clientTLS, func(ctx context.Context) (net.Conn, error) {
+			transport, err := newXHTTPTransport(&splithttp.Config{Host: "xhttp.test", Path: "/xhttp", Mode: mode, Xmux: &splithttp.XmuxConfig{HMaxRequestTimes: &splithttp.RangeConfig{From: 1, To: 1}}}, destination, clientTLS, func(ctx context.Context) (net.Conn, error) {
 				dials.Add(1)
 				return (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
-			})
+			}, "firefox")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -113,8 +113,8 @@ func TestXHTTPTransportTLSH2Modes(t *testing.T) {
 			if string(got) != "reply:second" {
 				t.Fatalf("response = %q", got)
 			}
-			if dials.Load() == 0 {
-				t.Fatal("protected raw dial was not used")
+			if dials.Load() < 2 {
+				t.Fatal("XMUX request budget did not rotate the protected connections")
 			}
 			if err := transport.Close(); err != nil {
 				t.Fatal(err)
@@ -138,14 +138,14 @@ func TestXHTTPTransportRejectsUnsupportedBeforeDial(t *testing.T) {
 		_, err := newXHTTPTransport(cfg, destination, &tls.Config{}, func(context.Context) (net.Conn, error) {
 			called = true
 			return nil, errors.New("unexpected dial")
-		})
+		}, "")
 		if !errors.Is(err, engine.ErrUnsupported) || called {
 			t.Fatalf("cfg %#v: err=%v dial=%t", cfg, err, called)
 		}
 	}
 	_, err := newXHTTPTransport(&splithttp.Config{Mode: "packet-up"}, destination, &tls.Config{NextProtos: []string{"http/1.1"}}, func(context.Context) (net.Conn, error) {
 		return nil, errors.New("unexpected dial")
-	})
+	}, "")
 	if !errors.Is(err, engine.ErrUnsupported) {
 		t.Fatalf("HTTP/1.1 ALPN: %v", err)
 	}

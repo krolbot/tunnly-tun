@@ -144,10 +144,12 @@ func TestPrepareManagedTransportRawGate(t *testing.T) {
 		t.Fatal("private transport name escaped into profile JSON")
 	}
 	for _, stream := range []string{
-		`{"network":"xhttp","security":"tls","tlsSettings":{"fingerprint":"chrome"}}`,
+		`{"network":"xhttp","security":"tls","tlsSettings":{"fingerprint":"unknown"}}`,
+		`{"network":"xhttp","security":"tls","tlsSettings":{"alpn":["http/1.1"]}}`,
 		`{"network":"xhttp","security":"tls","tlsSettings":{"alpn":["h3"]}}`,
 		`{"network":"grpc","security":"tls","grpcSettings":{"serviceName":"tun","idleTimeout":1}}`,
-		`{"network":"splithttp","security":"tls","xhttpSettings":{"xmux":{}}}`,
+		`{"network":"splithttp","security":"tls","xhttpSettings":{"xmux":{"hMaxRequestTimes":-1}}}`,
+		`{"network":"splithttp","security":"tls","xhttpSettings":{"extra":{"h2Params":{}}}}`,
 		`{"network":"xhttp","security":"tls","splithttpSettings":{"downloadSettings":{}}}`,
 		`{"network":"xhttp","security":"tls","tlsSettings":{"masterKeyLog":"never-open"}}`,
 		`{"network":"xhttp","security":"tls","sockopt":{"tcpKeepAliveInterval":30}}`,

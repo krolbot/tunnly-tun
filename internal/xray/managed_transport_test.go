@@ -29,7 +29,7 @@ func TestManagedNativeProfileTrafficAndRestart(t *testing.T) {
 	host := testHostAddress(t)
 	for _, tc := range []struct{ network, settings, serverSettings string }{
 		{"xhttp", `{"host":"gateway.invalid","path":"/edge","mode":"auto"}`, `{"host":"gateway.invalid","path":"/edge"}`},
-		{"splithttp", `{"host":"gateway.invalid","path":"/edge","mode":"packet-up"}`, `{"host":"gateway.invalid","path":"/edge"}`},
+		{"splithttp", `{"host":"gateway.invalid","path":"/edge","mode":"packet-up","extra":{"xmux":{"hMaxRequestTimes":1},"sessionIDPlacement":"cookie","seqPlacement":"query"}}`, `{"host":"gateway.invalid","path":"/edge","sessionIDPlacement":"cookie","seqPlacement":"query"}`},
 		{"xhttp", `{"host":"gateway.invalid","path":"/edge","mode":"stream-up"}`, `{"host":"gateway.invalid","path":"/edge"}`},
 		{"xhttp", `{"host":"gateway.invalid","path":"/edge","mode":"stream-one"}`, `{"host":"gateway.invalid","path":"/edge"}`},
 		{"grpc", `{"serviceName":"/edge/pipe|batch","authority":"gateway.invalid"}`, `{"serviceName":"/edge/pipe|batch"}`},
@@ -92,7 +92,11 @@ func nativeManagedProfile(t *testing.T, host netip.Addr, network, settings, serv
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = instance.Close() })
-	client := fmt.Sprintf(`{"dns":{"servers":["192.0.2.53"]},"inbounds":[{"protocol":"tun","tag":"tun","settings":{"gateway":["10.0.0.1"]}}],"outbounds":[{"protocol":"blackhole","tag":"fail-closed"},{"tag":"protected","protocol":"vless","settings":{"address":"gateway.invalid","port":%d,"id":%q,"encryption":"none"},"streamSettings":{"network":%q,"security":"tls",%q:%s,"tlsSettings":{"serverName":"gateway.invalid","alpn":["h2"],"certificates":[{"usage":"verify","certificate":%s}]}}}],"routing":{"rules":[{"type":"field","inboundTag":["tun"],"outboundTag":"protected"}]}}`, port, id, network, network+"Settings", settings, certificate)
+	tlsOptions := `"alpn":["h2"]`
+	if network == "splithttp" {
+		tlsOptions = `"alpn":["h2","http/1.1"],"fingerprint":"chrome"`
+	}
+	client := fmt.Sprintf(`{"dns":{"servers":["192.0.2.53"]},"inbounds":[{"protocol":"tun","tag":"tun","settings":{"gateway":["10.0.0.1"]}}],"outbounds":[{"protocol":"blackhole","tag":"fail-closed"},{"tag":"protected","protocol":"vless","settings":{"address":"gateway.invalid","port":%d,"id":%q,"encryption":"none"},"streamSettings":{"network":%q,"security":"tls",%q:%s,"tlsSettings":{"serverName":"gateway.invalid",%s,"certificates":[{"usage":"verify","certificate":%s}]}}}],"routing":{"rules":[{"type":"field","inboundTag":["tun"],"outboundTag":"protected"}]}}`, port, id, network, network+"Settings", settings, tlsOptions, certificate)
 	profile, err := Prepare(client, "")
 	if err != nil {
 		t.Fatal(err)
