@@ -79,6 +79,18 @@ public enum TunnelCore {
         ) else { throw bridgeError(error) }
         return LatencyProbe(probe)
     }
+
+    /// Measures one HTTPS request using the prepared Xray profile's rules, without a VPN.
+    public static func probeOfflineRoute(
+        _ profile: PreparedTunnelProfile, link: ProviderLink, url: String,
+        status: Int = 204, timeoutMs: Int = 5000
+    ) throws -> LatencyProbe {
+        var error: NSError?
+        guard let probe = TTMobileNewOfflineRouteProbe(
+            profile.value, NativeLink(link), url, status, timeoutMs, &error
+        ) else { throw bridgeError(error) }
+        return LatencyProbe(probe)
+    }
 }
 
 public enum TunnelPhase: String, Decodable {

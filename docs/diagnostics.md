@@ -1,6 +1,6 @@
 # Latency and local traffic profiling
 
-## Probe a location before connecting
+## Probe an outbound before connecting
 
 `TunnlyTun.probeOffline` (Kotlin) and `TunnelCore.probeOffline` (Swift) send one HTTPS request through a prepared profile, without creating a system VPN or asking for VPN permission. Pass the tag of the Xray outbound to measure, or pass a numeric destination IP for AmneziaWG. AWG sends to that IP **inside** the tunnel and still verifies the certificate against the URL hostname, which also supplies SNI and `Host`. There is no system DNS lookup for that AWG destination. Gateway lookups still use the host's physical network. The application supplies the endpoint, not the SDK.
 
@@ -26,6 +26,12 @@ let milliseconds = try probe.wait()
 The returned time includes cold start and runs through receipt of the verified response headers. A matching 2xx status is required (204 by default); redirects do not count. This is not ICMP and does not report link throughput. Unknown Xray tags fail rather than falling back to the default outbound. A profile that explicitly selects a direct outbound measures that direct path, not a proxy. The deadline covers the request; the result is delivered after runtime cleanup. Call `cancel()` if the host loses or replaces the physical link, or no longer needs the result.
 
 Only one engine runs per process: queue probes sequentially and cancel/await the current one before connecting. A live tunnel in the process makes an offline probe return `BUSY`; for Xray, use the session's `probe` to test an outbound in that live tunnel. On Android pass a non-VPN `Network` and declare normal `ACCESS_NETWORK_STATE` and `INTERNET` permissions. On iOS pass an appropriate `ProviderLink` from the process invoking the probe. Do not start an offline probe while the app's VPN is on in a different process: the SDK ownership guard is process-local.
+
+## Probe an Xray profile's route before connecting
+
+Use `TunnlyTun.probeOfflineRoute(profile, connectivityManager, physicalNetwork, url)` on Kotlin or `try TunnelCore.probeOfflineRoute(profile, link: physicalLink, url: url)` on Swift. Unlike `probeOffline` with an outbound tag, Xray routes this HTTPS request using the prepared TUN inbound's tag and the profile's routing rules. A matching rule can use a balancer, a direct route, or another outbound. Xray's default route still applies when appropriate; the SDK adds no fallback or balancer override.
+
+The result measures one verified response, not the fastest candidate or the state of a running VPN. No TUN, listener, or device source address is created. The probe does not wait for observatory warm-up or retry the request. The timeout covers cold start, but the reported latency starts after the engine has started. Ownership, cancellation, physical link, and response validation work as for `probeOffline`. AmneziaWG does not support this Xray-specific operation.
 
 ## Session diagnostics
 

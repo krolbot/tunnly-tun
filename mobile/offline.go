@@ -32,6 +32,24 @@ func NewOfflineProbe(profile *Profile, link Link, tag, raw, destinationIP string
 	} else if tag == "" || destinationIP != "" {
 		return nil, engine.ErrConfig
 	}
+	return startOfflineProbe(profile, link, tag, raw, destination, status, timeoutMs)
+}
+
+// NewOfflineRouteProbe measures an HTTPS request routed by a prepared Xray profile.
+func NewOfflineRouteProbe(profile *Profile, link Link, raw string, status, timeoutMs int) (*Probe, error) {
+	if profile == nil || profile.measure == nil || !validProbe(raw, status) || timeoutMs <= 0 || timeoutMs > 120000 {
+		return nil, engine.ErrConfig
+	}
+	if profile.awg {
+		return nil, engine.ErrUnsupported
+	}
+	if link == nil {
+		return nil, engine.ErrNoNetwork
+	}
+	return startOfflineProbe(profile, link, "", raw, netip.Addr{}, status, timeoutMs)
+}
+
+func startOfflineProbe(profile *Profile, link Link, tag, raw string, destination netip.Addr, status, timeoutMs int) (*Probe, error) {
 	owner.Lock()
 	if owner.active {
 		owner.Unlock()

@@ -14,6 +14,7 @@ import (
 )
 
 // Measure performs one HTTPS request without creating a TUN interface or starting an inbound listener.
+// An empty outboundTag uses the profile's routing and measures only the request.
 func Measure(ctx context.Context, profile *Profile, underlay engine.Underlay, target string, status int, outboundTag string) (latency time.Duration, err error) {
 	started := time.Now()
 	runtime, err := startOffline(ctx, profile, underlay)
@@ -26,6 +27,9 @@ func Measure(ctx context.Context, profile *Profile, underlay engine.Underlay, ta
 			err = errors.Join(err, closeErr)
 		}
 	}()
+	if outboundTag == "" {
+		return runtime.probe(ctx, "", target, status)
+	}
 	if _, err := runtime.Probe(ctx, outboundTag, target, status); err != nil {
 		return 0, err
 	}

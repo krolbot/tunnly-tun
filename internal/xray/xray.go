@@ -809,6 +809,10 @@ func (r *Runtime) Probe(ctx context.Context, tag, rawURL string, status int) (ti
 	if err := r.hasOutbound(tag); err != nil {
 		return 0, err
 	}
+	return r.probe(ctx, tag, rawURL, status)
+}
+
+func (r *Runtime) probe(ctx context.Context, tag, rawURL string, status int) (time.Duration, error) {
 	target, err := url.Parse(rawURL)
 	if err != nil || target.Scheme != "https" || target.Hostname() == "" || target.User != nil || target.Fragment != "" {
 		return 0, configError("probe URL")
@@ -832,7 +836,14 @@ func (r *Runtime) Probe(ctx context.Context, tag, rawURL string, status int) (ti
 	started := time.Now()
 	dialCtx, stop := r.requestContext(ctx)
 	defer stop()
-	dialCtx = session.SetForcedOutboundTagToContext(dialCtx, tag)
+	if tag != "" {
+		dialCtx = session.SetForcedOutboundTagToContext(dialCtx, tag)
+	} else {
+		dialCtx = session.ContextWithInbound(dialCtx, &session.Inbound{
+			Name: "tun", Tag: r.inbound.tag, User: &protocol.MemoryUser{Level: r.inbound.level},
+		})
+		dialCtx = session.ContextWithContent(dialCtx, &session.Content{SniffingRequest: r.inbound.sniffing})
+	}
 	connection, err := core.Dial(dialCtx, r.instance, destination)
 	if err != nil {
 		return 0, contextOrProbeError(dialCtx)

@@ -33,7 +33,12 @@ func TestOfflineProbeHoldsOwnerUntilCleanup(t *testing.T) {
 		}
 		pipe, _ := NewPacketPipe(1500)
 		defer pipe.Close()
-		probe, err := NewOfflineProbe(p, testLink{}, "proxy", "https://probe.test/", "", 204, 1000)
+		awgProfile := *p
+		awgProfile.awg = true
+		if _, err := NewOfflineRouteProbe(&awgProfile, testLink{}, "https://probe.test/", 204, 1000); !errors.Is(err, engine.ErrUnsupported) {
+			t.Fatalf("routed AWG probe: %v", err)
+		}
+		probe, err := NewOfflineRouteProbe(p, testLink{}, "https://probe.test/", 204, 1000)
 		if err != nil {
 			t.Fatal(err)
 		}

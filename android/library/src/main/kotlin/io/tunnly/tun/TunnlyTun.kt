@@ -299,16 +299,37 @@ object TunnlyTun {
         expectedStatus: Int = 204,
         timeoutMs: Long = 5_000,
     ): LatencyProbe {
+        val link = offlineLink(connectivity, network)
+        return nativeCall {
+            LatencyProbe(Mobile.newOfflineProbe(
+                profile.native, link, outboundTag, url,
+                destinationIp, expectedStatus.toLong(), timeoutMs,
+            ))
+        }
+    }
+
+    /** Measures one HTTPS request using the prepared Xray profile's rules, without a VPN. */
+    @JvmStatic
+    fun probeOfflineRoute(
+        profile: TunnelProfile,
+        connectivity: ConnectivityManager,
+        network: Network,
+        url: String,
+        expectedStatus: Int = 204,
+        timeoutMs: Long = 5_000,
+    ): LatencyProbe {
+        val link = offlineLink(connectivity, network)
+        return nativeCall {
+            LatencyProbe(Mobile.newOfflineRouteProbe(profile.native, link, url, expectedStatus.toLong(), timeoutMs))
+        }
+    }
+
+    private fun offlineLink(connectivity: ConnectivityManager, network: Network): Link {
         val capabilities = connectivity.getNetworkCapabilities(network)
         if (capabilities == null || !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
         ) throw TunnelException(TunnelErrorCode.NETWORK_UNAVAILABLE)
-        return nativeCall {
-            LatencyProbe(Mobile.newOfflineProbe(
-                profile.native, AndroidLink.probeOnly(network).native, outboundTag, url,
-                destinationIp, expectedStatus.toLong(), timeoutMs,
-            ))
-        }
+        return AndroidLink.probeOnly(network).native
     }
 
     /** Starts on a duplicate of [tun]. Pass null for [link] to wait offline for a network update. */

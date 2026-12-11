@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -23,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/krolbot/tunnly-tun/internal/engine"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/testing/servers/tcp"
@@ -69,7 +71,8 @@ func TestAutoSelectionSwitchesManagedXHTTPToGRPCWithoutRestart(t *testing.T) {
 	gatewayCertPEM, gatewayKeyPEM := managedGatewayCertificate(t)
 	xhttpPort, _ := managedAutoPeer(t, "xhttp", `{"host":"gateway.invalid","path":"/edge","mode":"auto"}`, xhttpBackend.String(), gatewayCertPEM, gatewayKeyPEM)
 	grpcPort, _ := managedAutoPeer(t, "grpc", `{"serviceName":"/edge/pipe|batch","authority":"gateway.invalid"}`, grpcBackend.String(), gatewayCertPEM, gatewayKeyPEM)
-	profile, err := Prepare("xray", managedAutoProfile(xhttpPort, grpcPort, gatewayCertPEM), "")
+	raw := managedAutoProfile(xhttpPort, grpcPort, gatewayCertPEM)
+	profile, err := Prepare("xray", raw, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +91,42 @@ func TestAutoSelectionSwitchesManagedXHTTPToGRPCWithoutRestart(t *testing.T) {
 	if xhttpRequests.Load() != 1 || grpcRequests.Load() != 1 {
 		t.Fatal("offline probes did not reach their respective peers")
 	}
+	t.Run("offline routing", func(t *testing.T) {
+		// Only the matching inbound and destination port reach the gRPC peer.
+		// The same denied request still succeeds with an explicit outbound tag.
+		document := strings.Replace(raw, `"protocol":"tun","tag":"tun"`, `"protocol":"tun","tag":"custom-inbound"`, 1)
+		routed, err := Prepare("xray", strings.Replace(document,
+			`"routing":{"balancers":[{"tag":"balance","selector":["out-"]}],"rules":[{"type":"field","inboundTag":["tun"],"balancerTag":"balance"}]}`,
+			`"routing":{"balancers":[{"tag":"test-route","selector":["out-b-grpc"]}],"rules":[{"type":"field","inboundTag":["custom-inbound"],"port":"1","balancerTag":"test-route"},{"type":"field","network":"tcp","outboundTag":"fail-closed"}]}`, 1), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		const allowed, denied = "https://127.0.0.1:1/probe", "https://127.0.0.1:2/probe"
+		probe, err := NewOfflineRouteProbe(routed, link, allowed, http.StatusNoContent, 5000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := probe.AwaitResult(); err != nil {
+			t.Fatalf("routed HTTPS: %v", err)
+		}
+		probe, err = NewOfflineRouteProbe(routed, link, denied, http.StatusNoContent, 5000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := probe.AwaitResult(); !errors.Is(err, engine.ErrProbe) {
+			t.Fatalf("blocked route: %v", err)
+		}
+		if xhttpRequests.Load() != 1 || grpcRequests.Load() != 2 {
+			t.Fatal("routed probes did not honor the selected route and the block rule")
+		}
+		probe, err = NewOfflineProbe(routed, link, "out-b-grpc", denied, "", http.StatusNoContent, 5000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := probe.AwaitResult(); err != nil || grpcRequests.Load() != 3 {
+			t.Fatalf("explicit outbound did not reach the gRPC peer: %v", err)
+		}
+	})
 	xhttpRequests.Store(0)
 	grpcRequests.Store(0)
 	link.calls.Store(0)
