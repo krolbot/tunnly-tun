@@ -27,6 +27,10 @@ The returned time includes cold start and runs through receipt of the verified r
 
 Only one engine runs per process: queue probes sequentially and cancel/await the current one before connecting. A live tunnel in the process makes an offline probe return `BUSY`; for Xray, use the session's `probe` to test an outbound in that live tunnel. On Android pass a non-VPN `Network` and declare normal `ACCESS_NETWORK_STATE` and `INTERNET` permissions. On iOS pass an appropriate `ProviderLink` from the process invoking the probe. Do not start an offline probe while the app's VPN is on in a different process: the SDK ownership guard is process-local.
 
+## Application-owned balancer override
+
+`TunnelSession.setBalancerOverride` in Kotlin and Swift changes a named Xray balancer only in the expected running engine generation. An empty outbound tag restores the profile's strategy. The target must belong to the balancer's selector or be its configured fallback. Explicit overrides are cleared by engine replacement and cannot be combined with `StartAuto`. Use a tagged `probe` to test a specific candidate before requesting an override, and confirm actual traffic through the VPN separately.
+
 ## Probe an Xray profile's route before connecting
 
 Use `TunnlyTun.probeOfflineRoute(profile, connectivityManager, physicalNetwork, url)` on Kotlin or `try TunnelCore.probeOfflineRoute(profile, link: physicalLink, url: url)` on Swift. Unlike `probeOffline` with an outbound tag, Xray routes this HTTPS request using the prepared TUN inbound's tag and the profile's routing rules. A matching rule can use a balancer, a direct route, or another outbound. Xray's default route still applies when appropriate; the SDK adds no fallback or balancer override.

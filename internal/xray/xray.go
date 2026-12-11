@@ -48,6 +48,7 @@ type Profile struct {
 	assets    string
 	inbound   inbound
 	balancers map[string][]string
+	fallbacks map[string]string
 }
 
 type inbound struct {
@@ -156,8 +157,9 @@ func Prepare(raw, assets string) (*Profile, error) {
 	}
 	var routingConfig struct {
 		Balancers []struct {
-			Tag      string
-			Selector []string
+			Tag         string
+			Selector    []string
+			FallbackTag string
 		}
 		Rules []struct {
 			BalancerTag string
@@ -168,6 +170,7 @@ func Prepare(raw, assets string) (*Profile, error) {
 		return nil, configError("routing")
 	}
 	balancers := make(map[string][]string)
+	fallbacks := make(map[string]string)
 	for _, rule := range routingConfig.Rules {
 		if rule.BalancerTag == "" || (len(rule.InboundTag) > 0 && !slices.Contains(rule.InboundTag, meta.tag)) {
 			continue
@@ -175,6 +178,7 @@ func Prepare(raw, assets string) (*Profile, error) {
 		for _, b := range routingConfig.Balancers {
 			if b.Tag == rule.BalancerTag {
 				balancers[b.Tag] = b.Selector
+				fallbacks[b.Tag] = b.FallbackTag
 			}
 		}
 	}
@@ -194,7 +198,7 @@ func Prepare(raw, assets string) (*Profile, error) {
 			return nil, err
 		}
 	}
-	return &Profile{raw: encoded, assets: assets, inbound: meta, balancers: balancers}, nil
+	return &Profile{raw: encoded, assets: assets, inbound: meta, balancers: balancers, fallbacks: fallbacks}, nil
 }
 
 func validateOutbounds(document map[string]json.RawMessage) error {
@@ -791,7 +795,7 @@ func (r *Runtime) Override(balancer, tag string) error {
 	if err != nil {
 		return err
 	}
-	if tag != "" && !slices.Contains(candidates, tag) {
+	if tag != "" && !slices.Contains(candidates, tag) && (r.profile.fallbacks[balancer] != tag || r.hasOutbound(tag) != nil) {
 		return fmt.Errorf("%w: outbound is not a candidate", engine.ErrNoCandidate)
 	}
 	router, ok := r.instance.GetFeature(routing.RouterType()).(routing.BalancerOverrider)

@@ -161,11 +161,12 @@ var owner struct {
 }
 
 type attempt struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-	runtime engine.Runtime
-	packets atomic.Pointer[packetCapture]
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	runtime   engine.Runtime
+	packets   atomic.Pointer[packetCapture]
+	overrides map[string]struct{} // guarded by Session.mu
 }
 type phase string
 

@@ -166,6 +166,11 @@ class TunnelSession internal constructor(private val native: Session) {
 
     fun stopAuto() { nativeCall { native.stopAuto() } }
 
+    /** Pins an outbound in the expected generation, or clears the pin with an empty tag. */
+    fun setBalancerOverride(balancer: String, outboundTag: String, expectedGeneration: Long) {
+        nativeCall { native.setBalancerOverride(balancer, outboundTag, expectedGeneration) }
+    }
+
     /** Blocks until native shutdown is confirmed or the deadline expires. Call off the main thread. */
     fun stop(timeoutMs: Long = 5_000) { nativeCall { native.stop(timeoutMs) } }
 }

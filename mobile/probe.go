@@ -99,6 +99,42 @@ type autoConfig struct {
 	cancel        context.CancelFunc
 }
 
+// SetBalancerOverride pins an outbound in the expected running generation.
+// An empty outbound restores the profile's strategy. StartAuto cannot own
+// selection concurrently with explicit overrides.
+func (s *Session) SetBalancerOverride(balancer, outboundTag string, expectedGeneration int64) error {
+	if balancer == "" || expectedGeneration <= 0 {
+		return engine.ErrConfig
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return engine.ErrStopped
+	}
+	if s.state.Engine != expectedGeneration || s.replacement != nil {
+		return engine.ErrCancelled
+	}
+	a, runtime, err := s.selectorLocked()
+	if err != nil {
+		return err
+	}
+	if s.auto != nil {
+		return engine.ErrBusy
+	}
+	if err = runtime.Override(balancer, outboundTag); err != nil {
+		return publicError(err)
+	}
+	if outboundTag == "" {
+		delete(a.overrides, balancer)
+	} else {
+		if a.overrides == nil {
+			a.overrides = make(map[string]struct{})
+		}
+		a.overrides[balancer] = struct{}{}
+	}
+	return nil
+}
+
 func (s *Session) StartAuto(balancer, raw string, status int) error {
 	if balancer == "" || !validProbe(raw, status) {
 		return engine.ErrConfig
@@ -116,7 +152,7 @@ func (s *Session) StartAuto(balancer, raw string, status int) error {
 	if len(tags) < 2 {
 		return engine.ErrConfig
 	}
-	if s.auto != nil {
+	if s.auto != nil || len(a.overrides) > 0 {
 		return engine.ErrBusy
 	}
 	s.auto = &autoConfig{balancer: balancer, url: raw, status: status}

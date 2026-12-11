@@ -203,6 +203,12 @@ public final class TunnelSession {
 
     public func stopAuto() throws { try nativeCall { try value?.stopAuto() } }
 
+    /// Pins an outbound in the expected generation, or clears the pin with an empty tag.
+    public func setBalancerOverride(balancer: String, outboundTag: String, expectedGeneration: Int64) throws {
+        guard let value else { throw TunnelCoreError.stopped }
+        try nativeCall { try value.setBalancerOverride(balancer, outboundTag: outboundTag, expectedGeneration: expectedGeneration) }
+    }
+
     /// Stop from the lifecycle queue, not the main thread. A timeout can be retried.
     public func stop(timeoutMs: Int = 5_000) throws {
         guard (1...120_000).contains(timeoutMs) else { throw TunnelCoreError.invalidConfiguration }

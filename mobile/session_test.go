@@ -323,6 +323,29 @@ func TestStopCancelsStartupAndRetainsOwnerUntilCleanup(t *testing.T) {
 		t.Fatalf("stopping A touched B: %v", e)
 	}
 }
+func TestBalancerOverrideRejectsStaleGeneration(t *testing.T) {
+	runtime := &selectorRuntime{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a := &attempt{ctx: ctx, runtime: runtime}
+	s := &Session{profile: &Profile{}, current: a, state: sessionState{Engine: 2, Status: running}}
+	if err := s.SetBalancerOverride("balance", "out-a", 1); !errors.Is(err, engine.ErrCancelled) {
+		t.Fatalf("stale override = %v", err)
+	}
+	if err := s.SetBalancerOverride("balance", "out-b", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StartAuto("balance", "https://probe.test/", 204); !errors.Is(err, engine.ErrBusy) {
+		t.Fatalf("automatic selector during explicit override = %v", err)
+	}
+	if err := s.SetBalancerOverride("balance", "", 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := runtime.overrideTargets(); len(got) != 2 || got[0] != "out-b" || got[1] != "" {
+		t.Fatalf("native overrides = %q", got)
+	}
+}
+
 func TestAutoSelectionIgnoresManualProbe(t *testing.T) {
 	runtime := &selectorRuntime{}
 	profile := &Profile{start: func(context.Context, engine.Port, engine.Underlay, int) (engine.Runtime, error) {
