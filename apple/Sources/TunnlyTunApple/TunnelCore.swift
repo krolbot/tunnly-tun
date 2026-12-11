@@ -262,7 +262,10 @@ public final class TunnelDiagnostics {
     /// Both JSON views may contain sensitive local observations.
     public func snapshotJSON() -> String { value.snapshotJSON() }
     public func readEventsJSON(after: Int64 = 0, limit: Int = 128) throws -> String {
-        try nativeCall { try value.readEventsJSON(after, limit: limit) }
+        var error: NSError?
+        let events = value.readEventsJSON(after, limit: limit, error: &error)
+        if let error { throw bridgeError(error) }
+        return events
     }
 
     public func closeFlow(generation: Int64, id: Int64) -> Bool { value.closeFlow(generation, id_: id) }
