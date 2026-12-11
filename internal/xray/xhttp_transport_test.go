@@ -131,8 +131,10 @@ func TestXHTTPTransportRejectsUnsupportedBeforeDial(t *testing.T) {
 	for _, cfg := range []*splithttp.Config{
 		{Mode: "h2c"},
 		{Mode: "packet-up", DownloadSettings: &internet.StreamConfig{}},
-
-		{Mode: "packet-up", ScMaxBufferedPosts: 1},
+		{Mode: "packet-up", ScMaxEachPostBytes: &splithttp.RangeConfig{From: 0, To: 1}},
+		{Mode: "packet-up", ScMaxEachPostBytes: &splithttp.RangeConfig{From: 1, To: 17 << 20}},
+		{Mode: "packet-up", ScMinPostsIntervalMs: &splithttp.RangeConfig{From: 12, To: 4}},
+		{Mode: "packet-up", H2Params: []byte(`{"unsupported":1}`)},
 	} {
 		called := false
 		_, err := newXHTTPTransport(cfg, destination, &tls.Config{}, func(context.Context) (net.Conn, error) {
@@ -148,5 +150,27 @@ func TestXHTTPTransportRejectsUnsupportedBeforeDial(t *testing.T) {
 	}, "")
 	if !errors.Is(err, engine.ErrUnsupported) {
 		t.Fatalf("HTTP/1.1 ALPN: %v", err)
+	}
+}
+
+func TestXHTTPPacketIntervalCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	conn := &xhttpConn{ctx: ctx, transport: &xhttpTransport{cfg: &splithttp.Config{
+		ScMinPostsIntervalMs: &splithttp.RangeConfig{From: 60000, To: 60000},
+	}}}
+	if err := conn.waitPacketInterval(); err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan error, 1)
+	go func() { finished <- conn.waitPacketInterval() }()
+	cancel()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("packet interval: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("packet interval did not stop on context cancellation")
 	}
 }

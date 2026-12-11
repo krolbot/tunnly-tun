@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/crypto"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 	xraytls "github.com/xtls/xray-core/transport/internet/tls"
@@ -35,8 +36,14 @@ func validateXHTTPSettings(cfg *splithttp.Config) error {
 	if cfg.DownloadSettings != nil {
 		return unsupported("XHTTP download settings")
 	}
-	if cfg.NoSSEHeader || cfg.ScMaxBufferedPosts != 0 || len(cfg.H2Params) != 0 || cfg.ServerMaxHeaderBytes != 0 {
-		return unsupported("XHTTP server-only settings")
+	if len(cfg.H2Params) != 0 {
+		return unsupported("XHTTP HTTP/2 settings")
+	}
+	if size := cfg.GetNormalizedScMaxEachPostBytes(); size.From <= 0 || size.To < size.From || size.To > 16<<20 {
+		return unsupported("XHTTP upload size range")
+	}
+	if interval := cfg.GetNormalizedScMinPostsIntervalMs(); interval.From < -1 || interval.To < interval.From {
+		return unsupported("XHTTP upload interval")
 	}
 	// Padding is built in memory on every request.
 	if pad := cfg.XPaddingBytes; pad != nil && (pad.From < 0 || pad.To < pad.From || pad.To > 64<<10) {
@@ -188,6 +195,7 @@ func (t *xhttpTransport) Dial(ctx context.Context) (net.Conn, error) {
 	t.conns[conn] = struct{}{}
 	switch mode {
 	case "packet-up":
+		conn.packetLimit = int(pickXHTTPRange(t.cfg.GetNormalizedScMaxEachPostBytes()))
 		conn.write = conn.postPacket
 		t.startWorker(func() { conn.openResponse(http.MethodGet, nil) })
 	case "stream-up":
@@ -248,14 +256,16 @@ type xhttpConn struct {
 	initialPool *splithttp.XmuxClient
 	uploadPool  *splithttp.XmuxClient // under transport.mu
 
-	writeMu sync.Mutex
-	reader  *xhttpDelayedReader
-	writer  *io.PipeWriter
-	write   func([]byte) (int, error)
-	session string
-	seq     uint64
-	remote  net.Addr
-	once    sync.Once
+	writeMu     sync.Mutex
+	reader      *xhttpDelayedReader
+	writer      *io.PipeWriter
+	write       func([]byte) (int, error)
+	session     string
+	seq         uint64
+	packetLimit int
+	lastPacket  time.Time
+	remote      net.Addr
+	once        sync.Once
 }
 
 // Keep the initial pool leased for the downstream response. Packet writes
@@ -327,10 +337,12 @@ func (c *xhttpConn) postPacket(data []byte) (int, error) {
 	t.workers.Add(1)
 	t.mu.Unlock()
 	defer t.workers.Done()
-	limit := int(c.transport.cfg.GetNormalizedScMaxEachPostBytes().From)
 	written := 0
 	for written < len(data) {
-		end := written + min(limit, len(data)-written)
+		end := written + min(c.packetLimit, len(data)-written)
+		if err := c.waitPacketInterval(); err != nil {
+			return written, err
+		}
 		if err := c.post(data[written:end]); err != nil {
 			c.cancel()
 			return written, err
@@ -338,6 +350,28 @@ func (c *xhttpConn) postPacket(data []byte) (int, error) {
 		written = end
 	}
 	return written, nil
+}
+
+func pickXHTTPRange(r *splithttp.RangeConfig) int32 {
+	return int32(crypto.RandBetween(int64(r.From), int64(r.To)))
+}
+
+func (c *xhttpConn) waitPacketInterval() error {
+	interval := c.transport.cfg.GetNormalizedScMinPostsIntervalMs()
+	if interval.From > 0 && !c.lastPacket.IsZero() {
+		after := time.Duration(pickXHTTPRange(interval))*time.Millisecond - time.Since(c.lastPacket)
+		if after > 0 {
+			timer := time.NewTimer(after)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-c.ctx.Done():
+				return c.ctx.Err()
+			}
+		}
+	}
+	c.lastPacket = time.Now()
+	return c.ctx.Err()
 }
 
 func (c *xhttpConn) post(data []byte) error {

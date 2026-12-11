@@ -36,6 +36,7 @@ import (
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/infra/conf"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	tun "github.com/xtls/xray-core/proxy/tun"
 	"github.com/xtls/xray-core/transport"
@@ -408,9 +409,16 @@ func validateRawXHTTPSettings(raw json.RawMessage, outer bool) error {
 		seen[key] = true
 		switch key {
 		case "host", "path", "mode", "headers", "xpaddingbytes", "xpaddingobfsmode", "xpaddingkey", "xpaddingheader",
-			"xpaddingplacement", "xpaddingmethod", "uplinkhttpmethod", "sessionidplacement", "sessionidkey",
-			"seqplacement", "seqkey", "uplinkdataplacement", "uplinkdatakey", "uplinkchunksize", "nogrpcheader":
-			// These fields are implemented by Xray's request and session helpers.
+			"xpaddingplacement", "xpaddingmethod", "uplinkhttpmethod", "sessionidplacement", "sessionidkey", "sessionidtable",
+			"seqplacement", "seqkey", "uplinkdataplacement", "uplinkdatakey", "uplinkchunksize", "nogrpcheader",
+			"scmaxeachpostbytes", "scminpostsintervalms", "nosseheader", "scmaxbufferedposts", "scstreamupserversecs", "servermaxheaderbytes":
+			// Native client settings and recognized server-only fields in shared templates.
+		case "sessionidlength":
+			// Bound the upstream session-entropy calculation before building the profile.
+			var length conf.Int32Range
+			if json.Unmarshal(value, &length) != nil || length.From <= 0 || length.To > 256 {
+				return unsupported("XHTTP session ID length")
+			}
 		case "xmux":
 			if err := validateManagedRawSettings(value, map[string]bool{"maxconcurrency": true, "maxconnections": true,
 				"cmaxreusetimes": true, "hmaxrequesttimes": true, "hmaxreusablesecs": true, "hkeepaliveperiod": true}, "XHTTP XMUX"); err != nil {

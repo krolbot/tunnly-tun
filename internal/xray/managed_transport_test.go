@@ -29,7 +29,7 @@ func TestManagedNativeProfileTrafficAndRestart(t *testing.T) {
 	host := testHostAddress(t)
 	for _, tc := range []struct{ network, settings, serverSettings string }{
 		{"xhttp", `{"host":"gateway.invalid","path":"/edge","mode":"auto"}`, `{"host":"gateway.invalid","path":"/edge"}`},
-		{"splithttp", `{"host":"gateway.invalid","path":"/edge","mode":"packet-up","extra":{"xmux":{"hMaxRequestTimes":1},"sessionIDPlacement":"cookie","seqPlacement":"query"}}`, `{"host":"gateway.invalid","path":"/edge","sessionIDPlacement":"cookie","seqPlacement":"query"}`},
+		{"splithttp", `{"host":"gateway.invalid","path":"/edge","mode":"packet-up","extra":{"xmux":{"hMaxRequestTimes":1},"noSSEHeader":false,"scStreamUpServerSecs":"20-80","scMaxEachPostBytes":"1536-6144","scMinPostsIntervalMs":"4-18","scMaxBufferedPosts":32,"serverMaxHeaderBytes":32768,"sessionIDTable":"Base62","sessionIDLength":"16-32","sessionIDPlacement":"cookie","seqPlacement":"query"}}`, `{"host":"gateway.invalid","path":"/edge","sessionIDPlacement":"cookie","seqPlacement":"query"}`},
 		{"xhttp", `{"host":"gateway.invalid","path":"/edge","mode":"stream-up"}`, `{"host":"gateway.invalid","path":"/edge"}`},
 		{"xhttp", `{"host":"gateway.invalid","path":"/edge","mode":"stream-one"}`, `{"host":"gateway.invalid","path":"/edge"}`},
 		{"grpc", `{"serviceName":"/edge/pipe|batch","authority":"gateway.invalid"}`, `{"serviceName":"/edge/pipe|batch"}`},
