@@ -205,6 +205,7 @@ func Prepare(raw, assets string) (*Profile, error) {
 func validateOutbounds(document map[string]json.RawMessage) error {
 	var outbounds []struct {
 		Protocol       string          `json:"protocol"`
+		Tag            string          `json:"tag"`
 		StreamSettings json.RawMessage `json:"streamSettings"`
 		Settings       json.RawMessage `json:"settings"`
 		SendThrough    string
@@ -215,6 +216,10 @@ func validateOutbounds(document map[string]json.RawMessage) error {
 	for _, outbound := range outbounds {
 		switch outbound.Protocol {
 		case "freedom", "blackhole", "dns", "vless", "vmess", "trojan", "shadowsocks", "socks", "http":
+		case "loopback":
+			if err := validateLoopback(outbound.Tag, outbound.Settings, outbound.StreamSettings); err != nil {
+				return err
+			}
 		default:
 			return unsupported("outbound transport")
 		}
@@ -751,6 +756,9 @@ func (p *Profile) Start(ctx context.Context, port engine.Port, underlay engine.U
 	runtime.instance, err = core.NewWithContext(runtime.ctx, config)
 	if err != nil {
 		return runtime.startFailure(fmt.Errorf("%w: Xray initialization", engine.ErrStart))
+	}
+	if err := guardLoopbacks(runtime.ctx, runtime.instance, config); err != nil {
+		return runtime.startFailure(err)
 	}
 	resolver, ok := runtime.instance.GetFeature(dns.ClientType()).(interface{ MayUseSystemResolver() bool })
 	if !ok || resolver.MayUseSystemResolver() {

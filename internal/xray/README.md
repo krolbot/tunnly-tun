@@ -31,6 +31,8 @@ This matrix excludes cleartext HTTP/2, HTTP/1.1 and HTTP/3 traffic, REALITY and 
 
 `Profile.Plan()` is deliberately empty because Xray has no system interface addresses, routes, DNS, or MTU for the host to apply.
 
+A named `loopback` outbound with `settings.inboundTag` can re-enter native Xray routing once per flow, including from a balancer `fallbackTag`. Another loopback hop closes the flow. This does not start a listener or make an underlay dial.
+
 ## Lifecycle
 
 Each runtime owns its XHTTP/gRPC clients, TLS ticket caches and protected sockets. Closing one flow cancels its own stream, not the shared client. `Runtime.Close` revokes the old runtime's dial scope, closes these resources, the public packet stack, Xray instance and attempt-owned port, waits for in-flight work, and restores the preceding Xray asset environment. A close error returns `engine.ErrUnconfirmed` and retains the process-wide owner to prevent another runtime from starting on top of it.

@@ -73,6 +73,9 @@ func startOffline(ctx context.Context, profile *Profile, underlay engine.Underla
 	if err != nil {
 		return runtime.startFailure(fmt.Errorf("%w: Xray initialization", engine.ErrStart))
 	}
+	if err := guardLoopbacks(runtime.ctx, runtime.instance, config); err != nil {
+		return runtime.startFailure(err)
+	}
 	resolver, ok := runtime.instance.GetFeature(dns.ClientType()).(interface{ MayUseSystemResolver() bool })
 	if !ok || resolver.MayUseSystemResolver() {
 		return runtime.startFailure(unsupported("Xray DNS can use the system resolver"))
