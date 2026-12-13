@@ -17,6 +17,35 @@ import (
 
 type testLink struct{}
 
+func TestPreparedMobileNetworkPlan(t *testing.T) {
+	const raw = `{"dns":{"servers":["192.0.2.53"]},"inbounds":[{"tag":"tun","protocol":"tun","settings":{"gateway":["fdfe:dcba:9876::1","172.19.0.1"]}}],"outbounds":[{"protocol":"blackhole"}]}`
+	p, err := Prepare("xray", raw, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan engine.NetworkPlan
+	if err := json.Unmarshal([]byte(p.NetworkPlanJSON()), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if plan.MTU != 1500 || len(plan.Addresses) != 1 || plan.Addresses[0] != "172.19.0.1/30" ||
+		len(plan.Routes) != 1 || plan.Routes[0] != "0.0.0.0/0" || len(plan.DNS) != 1 || plan.DNS[0] != "1.1.1.1" {
+		t.Fatalf("unexpected projected Xray plan: %+v", plan)
+	}
+	for _, mtu := range []int{0, 1420} {
+		p = &Profile{awg: true, plan: engine.NetworkPlan{MTU: mtu}}
+		if err := json.Unmarshal([]byte(p.NetworkPlanJSON()), &plan); err != nil {
+			t.Fatal(err)
+		}
+		want := mtu
+		if want == 0 {
+			want = 1280
+		}
+		if plan.MTU != want || p.plan.MTU != mtu {
+			t.Fatalf("AWG plan MTU = %d, want %d (stored MTU %d)", plan.MTU, want, p.plan.MTU)
+		}
+	}
+}
+
 func TestPublicErrorsAreStableAndAWGDoesNotSelect(t *testing.T) {
 	if _, err := Prepare("xray", "private invalid profile", ""); err != engine.ErrConfig {
 		t.Fatalf("expected the public configuration sentinel, got %v", err)

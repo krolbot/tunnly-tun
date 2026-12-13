@@ -24,6 +24,8 @@ type Profile struct {
 	measure measureProfile
 }
 
+const defaultAWGMTU = 1280
+
 func Prepare(kind, raw, assets string) (*Profile, error) {
 	if len(raw) == 0 || len(raw) > 8<<20 {
 		return nil, engine.ErrConfig
@@ -44,7 +46,7 @@ func Prepare(kind, raw, assets string) (*Profile, error) {
 		}, measure: func(c context.Context, l engine.Underlay, _, raw string, ip netip.Addr, status int, timeout time.Duration) (time.Duration, error) {
 			mtu := plan.MTU
 			if mtu == 0 {
-				mtu = 1280
+				mtu = defaultAWGMTU
 			}
 			return p.MeasureHTTPS(c, l, mtu, raw, ip, status, timeout)
 		}}, nil
@@ -69,6 +71,9 @@ func Prepare(kind, raw, assets string) (*Profile, error) {
 
 func (p *Profile) NetworkPlanJSON() string {
 	v := p.plan
+	if p.awg && v.MTU == 0 {
+		v.MTU = defaultAWGMTU
+	}
 	for _, s := range []*[]string{&v.Addresses, &v.Routes, &v.DNS, &v.SearchDomains} {
 		if *s == nil {
 			*s = []string{}
@@ -220,7 +225,7 @@ func Start(p *Profile, pipe *PacketPipe, link Link) (*Session, error) {
 }
 
 func start(p *Profile, mtu int, link Link, open func() (engine.Port, error), release func(), claim func() bool) (*Session, error) {
-	if p == nil || mtu < 576 || mtu > 65535 || (p.plan.MTU != 0 && p.plan.MTU != mtu) {
+	if p == nil || mtu < 576 || mtu > 65535 || (p.awg && p.plan.MTU != 0 && p.plan.MTU != mtu) {
 		release()
 		return nil, engine.ErrConfig
 	}

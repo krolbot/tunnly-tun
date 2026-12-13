@@ -573,8 +573,21 @@ func parseInbound(item rawInbound) (inbound, error) {
 	return result, nil
 }
 
-// Plan is empty because Xray has no host interface addresses or routes.
-func (p *Profile) Plan() engine.NetworkPlan { return engine.NetworkPlan{} }
+// Plan projects the standard mobile IPv4 interface. A packet-stack IPv6
+// address does not enable an OS-level IPv6 default route.
+func (p *Profile) Plan() engine.NetworkPlan {
+	for _, address := range p.inbound.addresses {
+		if address.Is4() {
+			return engine.NetworkPlan{
+				Addresses: []string{netip.PrefixFrom(address, 30).String()},
+				Routes:    []string{"0.0.0.0/0"},
+				DNS:       []string{"1.1.1.1"},
+				MTU:       1500,
+			}
+		}
+	}
+	return engine.NetworkPlan{}
+}
 
 type packetContextConfig struct{}
 

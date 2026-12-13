@@ -29,7 +29,7 @@ Use native `streamSettings` with `security: "tls"`. The peer must negotiate `h2`
 
 This matrix excludes cleartext HTTP/2, HTTP/1.1 and HTTP/3 traffic, REALITY and ECH, XHTTP `downloadSettings`, gRPC keepalive/window overrides, and transport-specific socket overrides. Unsupported options fail during profile preparation, before any socket opens. The adapters use official Xray parsing and routing; only the transport client is SDK-owned.
 
-`Profile.Plan()` is deliberately empty because Xray has no system interface addresses, routes, DNS, or MTU for the host to apply.
+`Profile.Plan()` returns the default mobile IPv4 plan when the packet inbound supplies an IPv4 gateway. The host applies the plan; a packet-stack IPv6 address does not enable a system IPv6 default route. A host that needs another interface policy can continue to supply its own interface settings.
 
 A named `loopback` outbound with `settings.inboundTag` can re-enter native Xray routing once per flow, including from a balancer `fallbackTag`. Another loopback hop closes the flow. This does not start a listener or make an underlay dial.
 
