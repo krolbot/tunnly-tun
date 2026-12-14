@@ -10,6 +10,18 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// SocketOwner resolves Android socket owners only during explicit app capture.
+type SocketOwner interface {
+	Lookup(network string, local []byte, localPort int, remote []byte, remotePort int) int
+}
+
+func (d *Diagnostics) ConfigureAppCapture(maxFlows int, owner SocketOwner) error {
+	if owner == nil || maxFlows <= 0 {
+		return engine.ErrConfig
+	}
+	return d.configureCapture(maxFlows, 0, 0, owner.Lookup)
+}
+
 func StartFD(p *Profile, fd, mtu int, link Link) (*Session, error) {
 	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
 	if err != nil || flags&unix.O_NONBLOCK == 0 {

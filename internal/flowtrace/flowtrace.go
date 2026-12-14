@@ -54,6 +54,7 @@ const (
 // Flow contains only metadata observed at the Xray packet and routing boundaries.
 type Flow struct {
 	ID                  uint64
+	OwnerUID            *int `json:",omitempty"`
 	Network             string
 	Source              string
 	OriginalDestination string
@@ -78,6 +79,8 @@ type Flow struct {
 
 // Open describes the tuple known before Xray dispatches a flow.
 type Open struct {
+	StartedAt           time.Time
+	OwnerUID            *int
 	Network             string
 	Source              string
 	OriginalDestination string
@@ -85,16 +88,20 @@ type Open struct {
 	DNS bool
 }
 
+// OwnerResolver looks up a numeric socket tuple before dispatch. Negative means unknown.
+type OwnerResolver func(network string, local []byte, localPort int, remote []byte, remotePort int) int
+
 // Capture is one bounded, local observation generation. It never exports data.
 type Capture struct {
-	mu         sync.Mutex
-	limit      int
-	closed     bool
-	ids        *atomic.Uint64
-	order      []uint64
-	flows      map[uint64]*flow
-	lost       int64
-	dnsTracked int
+	ResolveOwner OwnerResolver
+	mu           sync.Mutex
+	limit        int
+	closed       bool
+	ids          *atomic.Uint64
+	order        []uint64
+	flows        map[uint64]*flow
+	lost         int64
+	dnsTracked   int
 }
 
 type flow struct {
@@ -114,12 +121,12 @@ type Handle struct {
 
 // New creates a capture retaining at most limit active or completed flows.
 func New(limit int) *Capture {
-	return NewWithIDs(limit, new(atomic.Uint64))
+	return NewWithIDs(limit, new(atomic.Uint64), nil)
 }
 
 // NewWithIDs shares a sequence across captures in the same engine generation.
-func NewWithIDs(limit int, ids *atomic.Uint64) *Capture {
-	return &Capture{limit: limit, ids: ids, flows: make(map[uint64]*flow)}
+func NewWithIDs(limit int, ids *atomic.Uint64, resolve OwnerResolver) *Capture {
+	return &Capture{ResolveOwner: resolve, limit: limit, ids: ids, flows: make(map[uint64]*flow)}
 }
 
 func (h *Handle) ID() uint64 { return h.id }
@@ -144,12 +151,16 @@ func (c *Capture) Open(tuple Open, cancel context.CancelFunc) *Handle {
 			return nil
 		}
 	}
+	if tuple.StartedAt.IsZero() {
+		tuple.StartedAt = time.Now()
+	}
 	f := &flow{Flow: Flow{
 		ID:                  c.ids.Add(1),
+		OwnerUID:            tuple.OwnerUID,
 		Network:             tuple.Network,
 		Source:              tuple.Source,
 		OriginalDestination: tuple.OriginalDestination,
-		StartedAt:           time.Now(),
+		StartedAt:           tuple.StartedAt,
 		RouteRuleStatus:     RuleUnavailable,
 		State:               StateOpen,
 	}, active: true, cancel: cancel}
@@ -207,6 +218,10 @@ func (c *Capture) SnapshotWithLoss() ([]Flow, int64) {
 }
 
 func cloneFlow(value Flow) Flow {
+	if value.OwnerUID != nil {
+		uid := *value.OwnerUID
+		value.OwnerUID = &uid
+	}
 	value.DNSExchanges = append([]DNSExchange(nil), value.DNSExchanges...)
 	for i := range value.DNSExchanges {
 		value.DNSExchanges[i].Answers = append([]DNSAnswer(nil), value.DNSExchanges[i].Answers...)

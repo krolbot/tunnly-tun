@@ -43,6 +43,10 @@ func (d *Diagnostics) SetLogLevel(level string) error {
 // corresponding capture; a stopped packet capture remains drainable until a new
 // packet capture is explicitly configured.
 func (d *Diagnostics) ConfigureCapture(maxFlows, maxPackets, snapLength int) error {
+	return d.configureCapture(maxFlows, maxPackets, snapLength, nil)
+}
+
+func (d *Diagnostics) configureCapture(maxFlows, maxPackets, snapLength int, resolve flowtrace.OwnerResolver) error {
 	if maxFlows < 0 || maxFlows > 4096 || maxPackets < 0 || maxPackets > 4096 ||
 		(maxPackets == 0 && snapLength != 0) ||
 		(maxPackets > 0 && (snapLength < 1 || snapLength > 65535 || snapLength > packetCaptureBudget/maxPackets)) {
@@ -71,7 +75,7 @@ func (d *Diagnostics) ConfigureCapture(maxFlows, maxPackets, snapLength int) err
 		d.flow.Close()
 	}
 	if maxFlows > 0 {
-		flow, err := tracer.StartFlowTrace(maxFlows)
+		flow, err := tracer.StartFlowTrace(maxFlows, resolve)
 		if err != nil {
 			return publicError(err)
 		}

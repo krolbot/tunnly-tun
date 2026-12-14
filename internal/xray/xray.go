@@ -702,7 +702,7 @@ func (d underlayDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.De
 }
 
 // StartFlowTrace enables one bounded, local flow capture for this runtime.
-func (r *Runtime) StartFlowTrace(limit int) (*flowtrace.Capture, error) {
+func (r *Runtime) StartFlowTrace(limit int, resolve flowtrace.OwnerResolver) (*flowtrace.Capture, error) {
 	if limit < 1 {
 		return nil, configError("flow trace capacity")
 	}
@@ -718,7 +718,7 @@ func (r *Runtime) StartFlowTrace(limit int) (*flowtrace.Capture, error) {
 			r.trace.CompareAndSwap(current, nil)
 			continue
 		}
-		capture := flowtrace.NewWithIDs(limit, &r.traceIDs)
+		capture := flowtrace.NewWithIDs(limit, &r.traceIDs, resolve)
 		if !r.trace.CompareAndSwap(nil, capture) {
 			continue
 		}
@@ -1069,11 +1069,12 @@ func (h *packetHandler) HandleConnection(connection xnet.Conn, destination xnet.
 	defer h.runtime.workers.Done()
 	defer connection.Close()
 
+	source := xnet.DestinationFromAddr(connection.RemoteAddr())
 	ctx := session.ContextWithInbound(h.ctx, &session.Inbound{
 		Name:          "tun",
 		Tag:           h.runtime.inbound.tag,
 		CanSpliceCopy: 3,
-		Source:        xnet.DestinationFromAddr(connection.RemoteAddr()),
+		Source:        source,
 		User:          &protocol.MemoryUser{Level: h.runtime.inbound.level},
 	})
 	ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: h.runtime.inbound.sniffing})
@@ -1087,13 +1088,20 @@ func (h *packetHandler) HandleConnection(connection xnet.Conn, destination xnet.
 	if capture := h.runtime.trace.Load(); capture != nil && capture.Active() {
 		flowCtx, cancel := context.WithCancel(ctx)
 		stop := context.AfterFunc(flowCtx, func() { _ = connection.Close() })
-		source := ""
-		if address := connection.RemoteAddr(); address != nil {
-			source = address.String()
+		started := time.Now()
+		var owner *int
+		if resolve := capture.ResolveOwner; resolve != nil && source.Address != nil && destination.Address != nil &&
+			source.Address.Family().IsIP() && destination.Address.Family().IsIP() && source.Network == destination.Network && traceNetwork(destination) {
+			uid := resolve(destination.Network.SystemString(), source.Address.IP(), int(source.Port), destination.Address.IP(), int(destination.Port))
+			if uid >= 0 {
+				owner = &uid
+			}
 		}
 		flow := capture.Open(flowtrace.Open{
-			Network:             destination.Network.String(),
-			Source:              source,
+			Network:             destination.Network.SystemString(),
+			Source:              source.NetAddr(),
+			OwnerUID:            owner,
+			StartedAt:           started,
 			OriginalDestination: destination.String(),
 			DNS:                 traceDNSDestination(destination),
 		}, cancel)

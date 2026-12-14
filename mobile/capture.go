@@ -134,5 +134,5 @@ func pcapWords(data []byte, words ...uint32) []byte {
 }
 
 type flowTracer interface {
-	StartFlowTrace(int) (*flowtrace.Capture, error)
+	StartFlowTrace(int, flowtrace.OwnerResolver) (*flowtrace.Capture, error)
 }

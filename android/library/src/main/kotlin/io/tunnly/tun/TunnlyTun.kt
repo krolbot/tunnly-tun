@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
+import android.system.OsConstants
 import io.tunnly.tun.nativebridge.mobile.Link
 import io.tunnly.tun.nativebridge.mobile.Mobile
 import io.tunnly.tun.nativebridge.mobile.Probe
@@ -19,6 +20,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -219,6 +221,29 @@ class TunnelDiagnostics internal constructor(private val native: NativeDiagnosti
     /** Zero disables the corresponding capture. Capture is scoped to the current engine. */
     fun configureCapture(maxFlows: Int = 0, maxPackets: Int = 0, snapLength: Int = 0) {
         nativeCall { native.configureCapture(maxFlows.toLong(), maxPackets.toLong(), snapLength.toLong()) }
+    }
+
+    /** Enables flow-only capture with best-effort UID attribution by the active VPN. */
+    fun configureAppCapture(maxFlows: Int, service: VpnService) {
+        val connectivity = service.getSystemService(ConnectivityManager::class.java)
+        nativeCall {
+            native.configureAppCapture(maxFlows.toLong()) lookup@{ network, local, localPort, remote, remotePort ->
+                val protocol = when (network) {
+                    "tcp" -> OsConstants.IPPROTO_TCP
+                    "udp" -> OsConstants.IPPROTO_UDP
+                    else -> return@lookup -1L
+                }
+                try {
+                    connectivity?.getConnectionOwnerUid(
+                        protocol,
+                        InetSocketAddress(InetAddress.getByAddress(local), localPort.toInt()),
+                        InetSocketAddress(InetAddress.getByAddress(remote), remotePort.toInt()),
+                    )?.toLong() ?: -1L
+                } catch (_: Exception) {
+                    -1L
+                }
+            }
+        }
     }
 
     /** Both JSON views may contain sensitive local observations. */

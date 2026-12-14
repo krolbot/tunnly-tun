@@ -43,24 +43,24 @@ func TestFlowTraceLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runtime.StartFlowTrace(0); !errors.Is(err, engine.ErrConfig) {
+	if _, err := runtime.StartFlowTrace(0, nil); !errors.Is(err, engine.ErrConfig) {
 		t.Fatalf("zero capacity error = %v", err)
 	}
-	first, err := runtime.StartFlowTrace(1)
+	first, err := runtime.StartFlowTrace(1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runtime.StartFlowTrace(1); !errors.Is(err, engine.ErrBusy) {
+	if _, err := runtime.StartFlowTrace(1, nil); !errors.Is(err, engine.ErrBusy) {
 		t.Fatalf("second capture error = %v", err)
 	}
 	first.Close()
-	if _, err := runtime.StartFlowTrace(1); err != nil {
+	if _, err := runtime.StartFlowTrace(1, nil); err != nil {
 		t.Fatalf("replacement capture: %v", err)
 	}
 	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runtime.StartFlowTrace(1); !errors.Is(err, engine.ErrStopped) {
+	if _, err := runtime.StartFlowTrace(1, nil); !errors.Is(err, engine.ErrStopped) {
 		t.Fatalf("stopped runtime error = %v", err)
 	}
 }
@@ -97,7 +97,12 @@ func TestFlowTraceObservesRoutedPacketFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer runtime.Close()
-	capture, err := runtime.StartFlowTrace(2)
+	capture, err := runtime.StartFlowTrace(2, func(network string, local []byte, localPort int, remote []byte, remotePort int) int {
+		if network != "tcp" || !net.IP(local).IsLoopback() || localPort == 0 || !net.IP(remote).IsLoopback() || remotePort != listener.Addr().(*net.TCPAddr).Port {
+			return -1
+		}
+		return 12345
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +159,7 @@ func TestFlowTraceObservesRoutedPacketFlow(t *testing.T) {
 		t.Fatalf("flow count = %d", len(flows))
 	}
 	flow := flows[0]
-	if flow.State != flowtrace.StateClosed || flow.Network != destination.Network.String() || flow.Source != source || flow.OriginalDestination != destination.String() || flow.Target != destination.String() || flow.Outbound != "trace" || flow.Uplink < 4 || flow.Downlink < 4 || flow.StartedAt.IsZero() || flow.FirstUplinkAt.IsZero() || flow.FirstDownlinkAt.IsZero() || flow.RoutedAt.IsZero() || flow.ClosedAt.IsZero() || flow.RouteRuleStatus != flowtrace.RuleObserved || flow.RouteRuleTag != "tun-rule" {
+	if flow.State != flowtrace.StateClosed || flow.Network != "tcp" || flow.OwnerUID == nil || *flow.OwnerUID != 12345 || flow.Source != source || flow.OriginalDestination != destination.String() || flow.Target != destination.String() || flow.Outbound != "trace" || flow.Uplink < 4 || flow.Downlink < 4 || flow.StartedAt.IsZero() || flow.FirstUplinkAt.IsZero() || flow.FirstDownlinkAt.IsZero() || flow.RoutedAt.IsZero() || flow.ClosedAt.IsZero() || flow.RouteRuleStatus != flowtrace.RuleObserved || flow.RouteRuleTag != "tun-rule" {
 		t.Fatalf("flow = %#v", flow)
 	}
 	for _, event := range journal.Read(0, 512).Events {
@@ -184,7 +189,7 @@ func TestFlowTraceObservesPublishedOutboundFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer runtime.Close()
-	capture, err := runtime.StartFlowTrace(1)
+	capture, err := runtime.StartFlowTrace(1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +217,8 @@ func TestFlowTraceObservesPublishedOutboundFailure(t *testing.T) {
 	if _, err := io.WriteString(client, "ping"); err != nil {
 		t.Fatal(err)
 	}
-	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	// Keep the client open through the outbound retry budget.
+	_ = client.SetReadDeadline(time.Now().Add(8 * time.Second))
 	var response [1]byte
 	_, _ = client.Read(response[:])
 	_ = client.Close()

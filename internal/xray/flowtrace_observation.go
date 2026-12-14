@@ -61,7 +61,11 @@ func traceFailureClass(err error) flowtrace.FailureClass {
 }
 
 func traceDNSDestination(destination xnet.Destination) bool {
-	return destination.Port.Value() == 53 && (destination.Network == xnet.Network_TCP || destination.Network == xnet.Network_UDP)
+	return destination.Port.Value() == 53 && traceNetwork(destination)
+}
+
+func traceNetwork(destination xnet.Destination) bool {
+	return destination.Network == xnet.Network_TCP || destination.Network == xnet.Network_UDP
 }
 
 func observeTraceDNS(flow *flowtrace.Handle, content buf.MultiBuffer, uplink bool) {
