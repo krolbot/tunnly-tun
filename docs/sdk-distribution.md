@@ -1,13 +1,62 @@
-# Preparing an SDK distribution
+# SDK distribution and publication
 
-Pushes and pull requests to `main` run the Go checks on Linux unless they change only Markdown files. They do not build or upload SDK packages.
+Pushes and pull requests run Go checks only. Android and Apple SDK workflows are manual and produce candidate artifacts; they do not publish packages or create releases.
 
-The **Android SDK** and **Apple SDK** workflows run only on demand: open **Actions → Android SDK / Apple SDK → Run workflow** and select the ref to build. Neither workflow tags the source, signs an iOS application, publishes a GitHub Release, or deploys anything. The debug example APK is not a distributable SDK.
+## Consume version `0.1.0`
 
-1. Record the full commit SHA. In **Actions**, open the successful run of each workflow for that same SHA. Download `android-sdk-<sha>` and `apple-sdk-<sha>` separately within seven days. Do not select the latest artifact without checking its source revision.
-2. Locate `tunnly-tun-android.zip` and `TunnlyTunApple.zip` in their respective downloads. From the directory containing each ZIP and its accompanying checksum, run `shasum -a 256 -c <archive>.sha256` (or `sha256sum -c` on Linux). Open each archive's `inventory.json` and confirm `sourceCommit` matches the recorded SHA. The inventory hashes every payload file and includes the toolchain and exact dependency source links.
-3. Use the packaged local repository rather than copying binaries into a host project. Extract the Android ZIP into a host-owned SDK directory and add its `maven` directory to Gradle repositories; depend on the `mavenCoordinate` from `inventory.json` (`io.tunnly.tun:tunnly-tun-android:0.0.0-dev.<full commit SHA>` for CI builds). Extract the Apple ZIP into the host's local Swift package directory and add it as a local package; its `Package.swift` exposes the `TunnlyTunApple` library product. For an extension target, link the package product and embed the resolved `TunnlyTunApple.framework` in the signed application bundle. The [iOS example](../examples/ios/project.yml) shows how to embed the framework built for the current destination without linking it twice.
-4. Keep the ZIPs, checksums and commit SHA together. Preserve the embedded notices and source links; review [third-party obligations](../THIRD_PARTY_NOTICES.md) against the shipping binaries before redistribution. iOS signing is the host application's responsibility.
-5. Release only after the owner has approved that exact candidate and its acceptance evidence. Promote the same archives that were approved, not fresh builds from a moving branch. Keep released versions immutable; a fix requires a new version and new checksums.
+### Android
 
-The CLI equivalent for downloading one artifact is `gh run download <run-id> -R krolbot/tunnly-tun -n <artifact-name> -D <directory>`. If a run fails, use the failed step to distinguish compilation, packaging and upload failures. Retry the same revision for an infrastructure failure. If an artifact has expired or its checksum does not match, do not distribute it; any replacement must be verified and approved against its own bytes.
+GitHub Packages Maven access requires a GitHub account token with `read:packages`, including for this public Maven package. Keep it outside source control and expose it as `GITHUB_ACTOR` (or `GITHUB_USERNAME`) and `GITHUB_TOKEN`.
+
+```kotlin
+repositories {
+    maven {
+        url = uri("https://maven.pkg.github.com/krolbot/tunnly-tun")
+        credentials {
+            username = System.getenv("GITHUB_ACTOR") ?: System.getenv("GITHUB_USERNAME")
+            password = System.getenv("GITHUB_TOKEN")
+        }
+    }
+}
+
+dependencies {
+    implementation("io.tunnly.tun:tunnly-tun-android:0.1.0")
+}
+```
+
+The published POM declares `org.jetbrains.kotlin:kotlin-stdlib:2.2.10`. The AAR supports API 31+ on `arm64-v8a` and `x86_64`.
+
+### Apple
+
+Add the exact release tag in Xcode's **Add Package Dependencies** dialog, or use SwiftPM:
+
+```swift
+.package(url: "https://github.com/krolbot/tunnly-tun.git", exact: "0.1.0")
+```
+
+Link the `TunnlyTunApple` product to both the app and tunnel extension. Embed `TunnlyTunApple.framework` only in the signed app bundle; the extension resolves it through its existing rpath. The package requires iOS 15 and Swift tools 5.9.
+
+## Promote a verified candidate
+
+1. Run **Android SDK** and **Apple SDK** for the same full source SHA. Both runs must succeed and retain artifacts named `android-sdk-<sha>` and `apple-sdk-<sha>`.
+2. Dispatch **Publish SDK** with the immutable version, that full `source_commit`, and the two run IDs. It verifies the Actions API conclusion, workflow paths, run SHA, checksum sidecars, archive inventory hashes, Android API/ABI/facade/POM data, Apple XCFramework slices, and that engine inputs have not changed since `source_commit`.
+3. The workflow extracts the verified AAR without rebuilding, publishes it using `publishing/build.gradle.kts`, reads the Maven AAR/POM back, then creates `v<version>` at the publication commit and uploads both untouched SDK ZIPs, inventories, notices, license bundle, source module files, and `release-manifest.json`.
+
+`publishing/source.properties` pins the source commit for this release line. Updating it is an explicit new source release decision. The promotion script rejects changes to `go.mod`, `go.sum`, `mobile`, `internal`, `apple`, `android`, and build-tool inputs between the pinned source commit and publication HEAD; packaging and documentation changes are allowed.
+
+Versions are immutable. If the Maven version or GitHub Release already exists, the workflow proceeds only when the remote AAR/POM or release assets exactly match the candidate; otherwise it fails. Do not overwrite, delete, or retag a release to repair it—publish a new version from new verified runs.
+
+For local structural validation of already downloaded workflow artifacts (no build), run:
+
+```sh
+python3 scripts/promote-sdk.py prepare \
+  --version 0.1.0 \
+  --source-commit 0575f447a6f5b8ffb7cf0bef2088ad7795d8e970 \
+  --android-archive input/android/dist/tunnly-tun-android.zip \
+  --android-checksum input/android/dist/tunnly-tun-android.zip.sha256 \
+  --apple-archive input/apple/TunnlyTunApple.zip \
+  --apple-checksum input/apple/TunnlyTunApple.zip.sha256 \
+  --output dist/release
+```
+
+Keep the original archives and checksum sidecars together until promotion succeeds. The embedded licenses and third-party notices remain part of redistribution obligations; iOS signing is the host application's responsibility.

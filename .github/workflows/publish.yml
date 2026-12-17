@@ -1,0 +1,161 @@
+name: Publish SDK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Immutable SDK version
+        required: true
+        default: "0.1.0"
+      source_commit:
+        description: Full engine source commit used by both SDK workflows
+        required: true
+      android_run:
+        description: Successful Android SDK workflow run ID
+        required: true
+      apple_run:
+        description: Successful Apple SDK workflow run ID
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ inputs.version }}
+      SOURCE_COMMIT: ${{ inputs.source_commit }}
+      ANDROID_RUN: ${{ inputs.android_run }}
+      APPLE_RUN: ${{ inputs.apple_run }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify workflow provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          for item in "android:$ANDROID_RUN:.github/workflows/android.yml" "apple:$APPLE_RUN:.github/workflows/apple.yml"; do
+            IFS=: read -r platform run_id expected_path <<< "$item"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" > "$RUNNER_TEMP/$platform-run.json"
+            python3 - "$RUNNER_TEMP/$platform-run.json" "$SOURCE_COMMIT" <<'PY'
+          import json, sys
+          run = json.load(open(sys.argv[1]))
+          if run.get("conclusion") != "success" or run.get("head_sha") != sys.argv[2]:
+              raise SystemExit("workflow run must be successful and built from source_commit")
+          print(run["workflow_id"])
+          PY
+            workflow_id="$(python3 - "$RUNNER_TEMP/$platform-run.json" <<'PY'
+          import json, sys
+          print(json.load(open(sys.argv[1]))["workflow_id"])
+          PY
+            )"
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_id" > "$RUNNER_TEMP/$platform-workflow.json"
+            python3 - "$RUNNER_TEMP/$platform-workflow.json" "$expected_path" <<'PY'
+          import json, sys
+          if json.load(open(sys.argv[1])).get("path") != sys.argv[2]:
+              raise SystemExit("workflow path does not match the SDK platform")
+          PY
+          done
+      - name: Download verified SDK artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p input/android input/apple
+          gh run download "$ANDROID_RUN" --repo "$GITHUB_REPOSITORY" --name "android-sdk-$SOURCE_COMMIT" --dir input/android
+          gh run download "$APPLE_RUN" --repo "$GITHUB_REPOSITORY" --name "apple-sdk-$SOURCE_COMMIT" --dir input/apple
+      - name: Prepare release candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/promote-sdk.py prepare \
+            --version "$VERSION" --source-commit "$SOURCE_COMMIT" \
+            --android-archive input/android/dist/tunnly-tun-android.zip \
+            --android-checksum input/android/dist/tunnly-tun-android.zip.sha256 \
+            --apple-archive input/apple/TunnlyTunApple.zip \
+            --apple-checksum input/apple/TunnlyTunApple.zip.sha256 \
+            --output dist/release
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17.0.21+2'
+      - name: Install Gradle
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error https://services.gradle.org/distributions/gradle-9.5.1-bin.zip -o "$RUNNER_TEMP/gradle.zip"
+          printf '%s  %s\n' bafc141b619ad6350fd975fc903156dd5c151998cc8b058e8c1044ab5f7b031f "$RUNNER_TEMP/gradle.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/gradle-9.5.1/bin" >> "$GITHUB_PATH"
+      - name: Publish or verify immutable Maven package
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          aar="dist/release/tunnly-tun-android-$VERSION.aar"
+          if python3 scripts/promote-sdk.py verify-maven --version "$VERSION" --source-commit "$SOURCE_COMMIT" --aar "$aar"; then
+            exit 0
+          else
+            status=$?
+            [[ $status -eq 3 ]] || exit "$status"
+          fi
+          gradle --no-daemon -p publishing publish \
+            -PsdkVersion="$VERSION" -PsourceRevision="$SOURCE_COMMIT" -PprebuiltAar="$GITHUB_WORKSPACE/$aar"
+          python3 scripts/promote-sdk.py verify-maven --version "$VERSION" --source-commit "$SOURCE_COMMIT" --aar "$aar"
+      - name: Create or verify immutable GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          assets=(
+            dist/release/tunnly-tun-android.zip
+            dist/release/TunnlyTunApple.zip
+            dist/release/release-manifest.json
+            dist/release/android-inventory.json
+            dist/release/apple-inventory.json
+            dist/release/licenses.zip
+            dist/release/LICENSE
+            dist/release/THIRD_PARTY_NOTICES.md
+            dist/release/go.mod
+            dist/release/go.sum
+          )
+          expected_assets="$(printf '%s\n' "${assets[@]##*/}" | sort)"
+          verify_tag() {
+            gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" > "$RUNNER_TEMP/tag-ref.json"
+            python3 - "$RUNNER_TEMP/tag-ref.json" "$GITHUB_SHA" <<'PY'
+          import json, sys
+          ref = json.load(open(sys.argv[1]))["object"]
+          if ref["type"] != "commit" or ref["sha"] != sys.argv[2]:
+              raise SystemExit("release tag does not point at publication HEAD")
+          PY
+          }
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)" == "$GITHUB_SHA" ]]
+            verify_tag
+            mkdir "$RUNNER_TEMP/existing-release"
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/existing-release"
+            actual_assets="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort)"
+            [[ "$actual_assets" == "$expected_assets" ]]
+            for asset in "${assets[@]}"; do
+              cmp -s "$asset" "$RUNNER_TEMP/existing-release/$(basename "$asset")"
+            done
+          else
+            gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "Tunnly Tun $VERSION" --notes "SDK release for $SOURCE_COMMIT"
+            verify_tag
+            mkdir "$RUNNER_TEMP/created-release"
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/created-release"
+            actual_assets="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort)"
+            [[ "$actual_assets" == "$expected_assets" ]]
+            for asset in "${assets[@]}"; do
+              cmp -s "$asset" "$RUNNER_TEMP/created-release/$(basename "$asset")"
+            done
+          fi

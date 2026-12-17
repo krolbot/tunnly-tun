@@ -4,9 +4,10 @@ A standalone host-owned mobile packet tunnel library for Xray and AmneziaWG. It 
 
 ## Build and integrate
 
-- **Android 12+ (API 31+, arm64-v8a and x86_64):** use the [Android build instructions](android/README.md) to produce `dist/tunnly-tun-android.aar`. The [sample](examples/android/README.md) resolves it from the bundled local Maven repository.
-- **Apple (iOS 15+, arm64 device, arm64/x86_64 simulator):** use the [iOS build instructions](examples/ios/README.md) to produce `dist/TunnlyTunApple.xcframework`. The sample extension consumes it via the bundled Swift package.
+- **Android 12+ (API 31+, arm64-v8a and x86_64):** consume `io.tunnly.tun:tunnly-tun-android:0.1.0` from GitHub Packages. The [distribution guide](docs/sdk-distribution.md#android) covers the required `read:packages` token and repository configuration.
+- **Apple (iOS 15+, arm64 device, arm64/x86_64 simulator):** add `https://github.com/krolbot/tunnly-tun.git` at exact version `0.1.0` and link its `TunnlyTunApple` product. The remote Swift package downloads the release XCFramework and verifies its checksum.
 - **Core checks:** `GOTOOLCHAIN=local go test -race ./...` with Go 1.27.4. The tests include real local Xray TCP/UDP packet round trips and an encrypted AmneziaWG round trip to a separate peer.
+- **SDK releases:** Android and Apple workflows create verified candidates only. [Promote a candidate manually](docs/sdk-distribution.md#promote-a-verified-candidate) to an immutable Maven version and GitHub Release; never replace a released version.
 
 The host prepares a native [Xray JSON](internal/xray/README.md) or [AmneziaWG quick config](internal/awg/README.md), applies the system interface settings, and starts the session. The prepared profile reports the mobile network plan: Xray projects the packet inbound's IPv4 gateway; AWG preserves the profile and uses MTU 1280 when not specified. A session owns one engine at a time. `running` means started, not reachable. A broken packet port reports `PACKET_IO_FAILED`; the host can stop or submit a newer network epoch to retry on its existing interface. Serialize host lifecycle calls and report network changes with increasing epochs. Close original platform resources only after stopping. Apple host code supplies its underlay policy; see [gateway DNS in the iOS example](examples/ios/README.md#network-ownership-and-dns).
 
