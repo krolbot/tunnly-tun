@@ -6,6 +6,7 @@ A standalone host-owned mobile packet tunnel library for Xray and AmneziaWG. It 
 
 - **Android 12+ (API 31+, arm64-v8a and x86_64):** consume `io.tunnly.tun:tunnly-tun-android:0.1.0` from GitHub Packages. The [distribution guide](docs/sdk-distribution.md#android) covers the required `read:packages` token and repository configuration.
 - **Apple (iOS 15+, arm64 device, arm64/x86_64 simulator):** add `https://github.com/krolbot/tunnly-tun.git` at exact version `0.1.0` and link its `TunnlyTunApple` product. The remote Swift package downloads the release XCFramework and verifies its checksum.
+- **Desktop Go host (Windows, Linux, macOS; amd64 and arm64):** import `github.com/krolbot/tunnly-tun/desktop`. The [desktop guide](docs/desktop.md) defines physical-interface binding, direct DNS, stop/replacement rules, the cross-build matrix, and the mobile boundary.
 - **Core checks:** `GOTOOLCHAIN=local go test -race ./...` with Go 1.27.4. The tests include real local Xray TCP/UDP packet round trips and an encrypted AmneziaWG round trip to a separate peer.
 - **SDK releases:** Android and Apple workflows create verified candidates only. [Promote a candidate manually](docs/sdk-distribution.md#promote-a-verified-candidate) to an immutable Maven version and GitHub Release; never replace a released version.
 
