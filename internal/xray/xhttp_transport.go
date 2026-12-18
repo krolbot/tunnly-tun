@@ -118,15 +118,19 @@ func newXHTTPTransport(cfg *splithttp.Config, dest xnet.Destination, tlsConfig *
 	}
 	u := url.URL{Scheme: "https", Host: host, Path: cfg.GetNormalizedPath(), RawQuery: cfg.GetNormalizedQuery()}
 	t := &xhttpTransport{cfg: cfg, dest: dest, url: u, clients: make(map[*xhttpClient]struct{}), conns: make(map[*xhttpConn]struct{})}
-	muxConfig := cfg.Xmux
-	if muxConfig == nil {
-		muxConfig = &splithttp.XmuxConfig{}
-	}
+	muxConfig := cfg.GetXmux()
 	keepalive := xnet.ChromeH2KeepAlivePeriod
-	if muxConfig.HKeepAlivePeriod != 0 {
+	if muxConfig != nil && muxConfig.HKeepAlivePeriod != 0 {
 		keepalive = max(0, time.Duration(muxConfig.HKeepAlivePeriod)*time.Second)
 	}
-	t.xmux = splithttp.NewXmuxManager(*muxConfig, func() splithttp.XmuxConn {
+	t.xmux = splithttp.NewXmuxManager(splithttp.XmuxConfig{
+		MaxConcurrency:   muxConfig.GetMaxConcurrency(),
+		MaxConnections:   muxConfig.GetMaxConnections(),
+		CMaxReuseTimes:   muxConfig.GetCMaxReuseTimes(),
+		HMaxRequestTimes: muxConfig.GetHMaxRequestTimes(),
+		HMaxReusableSecs: muxConfig.GetHMaxReusableSecs(),
+		HKeepAlivePeriod: muxConfig.GetHKeepAlivePeriod(),
+	}, func() splithttp.XmuxConn {
 		// The manager calls this only under t.mu.
 		for client := range t.clients {
 			if client.IsClosed() {
