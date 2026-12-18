@@ -117,7 +117,7 @@ final class PacketFlowAdapter {
     }
 
     private func isCurrent(_ expected: Recipient) -> Bool {
-        recipient?.id == expected.id && recipient?.generation == expected.generation
+        recipient?.id == expected.id
     }
 
     private func ipFamily(for packet: Data) -> NSNumber? {

@@ -8,14 +8,11 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/http"
-	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/krolbot/tunnly-tun/internal/engine"
-	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/testing/servers/tcp"
@@ -164,28 +161,6 @@ func TestXHTTPTransportRejectsUnsupportedBeforeDial(t *testing.T) {
 	}, "")
 	if !errors.Is(err, engine.ErrUnsupported) {
 		t.Fatalf("HTTP/1.1 ALPN: %v", err)
-	}
-}
-
-func BenchmarkXHTTPPacketRequestBuffer(b *testing.B) {
-	data := make([]byte, 64<<10)
-	cfg := &splithttp.Config{Mode: "packet-up", UplinkDataPlacement: "body"}
-	for _, variant := range []struct {
-		name    string
-		payload func() buf.MultiBuffer
-	}{
-		{name: "previous-merge", payload: func() buf.MultiBuffer { return buf.MergeBytes(nil, data) }},
-		{name: "unmanaged-source", payload: func() buf.MultiBuffer { return buf.MultiBuffer{buf.FromBytes(data)} }},
-	} {
-		b.Run(variant.name, func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				request := &http.Request{URL: &url.URL{Path: "/xhttp"}}
-				if err := cfg.FillPacketRequest(request, "session", "1", variant.payload()); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
 	}
 }
 
