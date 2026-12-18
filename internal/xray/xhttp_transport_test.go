@@ -8,11 +8,14 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/krolbot/tunnly-tun/internal/engine"
+	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/testing/servers/tcp"
@@ -29,7 +32,7 @@ func TestXHTTPTransportTLSH2Modes(t *testing.T) {
 	listener, err := splithttp.ListenXH(context.Background(), xnet.LocalHostIP, port, &internet.MemoryStreamConfig{
 		ProtocolName: "splithttp",
 		ProtocolSettings: &splithttp.Config{
-			Host: "xhttp.test", Path: "/xhttp", Mode: "auto",
+			Host: "xhttp.test", Path: "/xhttp", Mode: "auto", UplinkDataPlacement: "auto",
 		},
 		SecurityType: "tls",
 		SecuritySettings: &xraytls.Config{
@@ -68,10 +71,21 @@ func TestXHTTPTransportTLSH2Modes(t *testing.T) {
 	clientTLS := &tls.Config{RootCAs: roots, ServerName: "xhttp.test", NextProtos: []string{"h2", "http/1.1"}}
 	destination := xnet.TCPDestination(xnet.LocalHostIP, port)
 
-	for _, mode := range []string{"auto", "packet-up", "stream-up", "stream-one"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, test := range []struct{ mode, placement string }{
+		{mode: "auto"},
+		{mode: "packet-up"},
+		{mode: "packet-up", placement: "header"},
+		{mode: "packet-up", placement: "cookie"},
+		{mode: "stream-up"},
+		{mode: "stream-one"},
+	} {
+		name := test.mode
+		if test.placement != "" {
+			name += "-" + test.placement
+		}
+		t.Run(name, func(t *testing.T) {
 			var dials atomic.Int32
-			transport, err := newXHTTPTransport(&splithttp.Config{Host: "xhttp.test", Path: "/xhttp", Mode: mode, Xmux: &splithttp.XmuxConfig{HMaxRequestTimes: &splithttp.RangeConfig{From: 1, To: 1}}}, destination, clientTLS, func(ctx context.Context) (net.Conn, error) {
+			transport, err := newXHTTPTransport(&splithttp.Config{Host: "xhttp.test", Path: "/xhttp", Mode: test.mode, UplinkDataPlacement: test.placement, Xmux: &splithttp.XmuxConfig{HMaxRequestTimes: &splithttp.RangeConfig{From: 1, To: 1}}}, destination, clientTLS, func(ctx context.Context) (net.Conn, error) {
 				dials.Add(1)
 				return (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
 			}, "firefox")
@@ -150,6 +164,28 @@ func TestXHTTPTransportRejectsUnsupportedBeforeDial(t *testing.T) {
 	}, "")
 	if !errors.Is(err, engine.ErrUnsupported) {
 		t.Fatalf("HTTP/1.1 ALPN: %v", err)
+	}
+}
+
+func BenchmarkXHTTPPacketRequestBuffer(b *testing.B) {
+	data := make([]byte, 64<<10)
+	cfg := &splithttp.Config{Mode: "packet-up", UplinkDataPlacement: "body"}
+	for _, variant := range []struct {
+		name    string
+		payload func() buf.MultiBuffer
+	}{
+		{name: "previous-merge", payload: func() buf.MultiBuffer { return buf.MergeBytes(nil, data) }},
+		{name: "unmanaged-source", payload: func() buf.MultiBuffer { return buf.MultiBuffer{buf.FromBytes(data)} }},
+	} {
+		b.Run(variant.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				request := &http.Request{URL: &url.URL{Path: "/xhttp"}}
+				if err := cfg.FillPacketRequest(request, "session", "1", variant.payload()); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

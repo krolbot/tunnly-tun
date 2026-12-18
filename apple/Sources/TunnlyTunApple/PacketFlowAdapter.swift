@@ -81,15 +81,15 @@ final class PacketFlowAdapter {
     func detach() { stateQueue.sync { recipient = nil; pipe = nil } }
 
     private func beginReadIfNeeded() {
-        guard !readPending, let expected = recipient else { return }
+        guard !readPending, let expectedID = recipient?.id else { return }
         readPending = true
         flow.readPackets { [weak self] packets, families in
             guard let self else { return }
             self.stateQueue.async {
                 self.readPending = false
-                if self.isCurrent(expected) {
+                if let current = self.recipient, current.id == expectedID {
                     for (packet, family) in zip(packets, families) where self.ipFamily(for: packet) == family {
-                        _ = expected.pipe.submit(for: expected.generation, b: packet)
+                        _ = current.pipe.submit(for: current.generation, b: packet)
                     }
                 }
                 // A stale callback is discarded before this starts the next read.

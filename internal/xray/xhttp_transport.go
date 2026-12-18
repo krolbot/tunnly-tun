@@ -379,7 +379,7 @@ func (c *xhttpConn) post(data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := c.transport.cfg.FillPacketRequest(req, c.session, fmt.Sprintf("%d", c.seq), buf.MergeBytes(nil, data)); err != nil {
+	if err := c.transport.cfg.FillPacketRequest(req, c.session, fmt.Sprintf("%d", c.seq), buf.MultiBuffer{buf.FromBytes(data)}); err != nil {
 		return err
 	}
 	c.seq++

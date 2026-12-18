@@ -135,5 +135,27 @@ struct PacketFlowAdapterCheck {
         precondition(output.0 == [outputPacket] && output.1 == [NSNumber(value: AF_INET)], "output IP family was wrong")
         precondition(failures.waitFor(.writeRejected), "writePackets(false) was reported as success")
         precondition(newPipe.testIsClosed(), "writePackets(false) left the engine queue open")
+        checkPendingReadReleasesStoppedPipe()
+    }
+
+    private static func checkPendingReadReleasesStoppedPipe() {
+        let flow = DelayedPacketFlow()
+        let adapter = PacketFlowAdapter(packetFlow: flow) { _ in }
+        weak var stoppedPipe: TTMobilePacketPipe?
+        autoreleasepool {
+            let pipe = TTMobilePacketPipe()
+            stoppedPipe = pipe
+            adapter.attach(pipe: pipe)
+            pipe.testOpen()
+            precondition(flow.waitForReadCount(1), "first read was not requested")
+            adapter.detach()
+            pipe.close()
+        }
+        let deadline = Date().addingTimeInterval(1)
+        while stoppedPipe != nil && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        precondition(stoppedPipe == nil, "pending read retained the stopped packet pipe")
+        precondition(flow.readCount() == 1, "stop requested another packet-flow read")
     }
 }
