@@ -27,6 +27,79 @@ type Probe struct {
 }
 type ProbeResult struct{ LatencyMs int64 }
 
+type probeKey struct {
+	attempt            *attempt
+	epoch              int64
+	balancer, tag, url string
+	status             int
+}
+
+type sharedProbe struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	latency time.Duration
+	err     error
+}
+
+// The native request belongs to the attempt, not to whichever waiter arrived first.
+// Each waiter can leave independently; the last departure cancels the request.
+func (s *Session) probeShared(ctx context.Context, a *attempt, r selector, balancer, tag, raw string, status int) (time.Duration, error, <-chan struct{}) {
+	s.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		done := make(chan struct{})
+		close(done)
+		return 0, err, done
+	}
+	key := probeKey{a, s.epoch, balancer, tag, raw, status}
+	if s.probes == nil {
+		s.probes = make(map[probeKey]*sharedProbe)
+	}
+	p := s.probes[key]
+	if p == nil {
+		nativeCtx, cancel := context.WithCancel(a.ctx)
+		p = &sharedProbe{done: make(chan struct{}), cancel: cancel}
+		s.probes[key] = p
+		go func() {
+			p.latency, p.err = r.Probe(nativeCtx, tag, raw, status)
+			cancel()
+			s.mu.Lock()
+			if s.probes[key] == p {
+				delete(s.probes, key)
+			}
+			close(p.done)
+			s.mu.Unlock()
+		}()
+	}
+	p.waiters++
+	s.mu.Unlock()
+	select {
+	case <-p.done:
+	case <-ctx.Done():
+	}
+	s.mu.Lock()
+	p.waiters--
+	if p.waiters == 0 {
+		if s.probes[key] == p {
+			delete(s.probes, key)
+		}
+		p.cancel()
+	}
+	var latency time.Duration
+	var err error
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	} else if a.ctx.Err() != nil || s.current != a || s.epoch != key.epoch {
+		err = engine.ErrCancelled
+	} else {
+		// A closed done channel publishes the native result before we read it.
+		latency, err = p.latency, p.err
+	}
+	s.mu.Unlock()
+	return latency, err, p.done
+}
+
 func (p *Probe) Cancel() { p.cancel() }
 func (p *Probe) AwaitResult() (*ProbeResult, error) {
 	<-p.done
@@ -58,10 +131,25 @@ func (s *Session) NewProbe(tag, raw string, status, timeoutMs int) (*Probe, erro
 	ctx, cancel := context.WithTimeout(a.ctx, time.Duration(timeoutMs)*time.Millisecond)
 	p := &Probe{cancel: cancel, done: make(chan struct{})}
 	a.wg.Go(func() {
-		defer func() { cancel(); s.mu.Lock(); s.manual = false; s.mu.Unlock(); close(p.done) }()
-		d, err := r.Probe(ctx, tag, raw, status)
+		balancer := ""
 		s.mu.Lock()
-		defer s.mu.Unlock()
+		if s.auto != nil {
+			if tags, err := r.ManagedCandidates(s.auto.balancer); err == nil && slices.Contains(tags, tag) {
+				balancer = s.auto.balancer
+			}
+		}
+		s.mu.Unlock()
+		d, err, nativeDone := s.probeShared(ctx, a, r, balancer, tag, raw, status)
+		s.mu.Lock()
+		defer func() {
+			s.mu.Unlock()
+			cancel()
+			close(p.done)
+			<-nativeDone // A cancelled native request still owns the manual slot.
+			s.mu.Lock()
+			s.manual = false
+			s.mu.Unlock()
+		}()
 		if s.current != a || a.ctx.Err() != nil {
 			err = engine.ErrCancelled
 		} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -126,6 +214,7 @@ type autoRequest struct {
 
 type autoConfig struct {
 	balancer, url string
+	attempt       *attempt
 	status        int
 	cancel        context.CancelFunc
 	wake          chan struct{}
@@ -352,6 +441,7 @@ func (s *Session) launchAutoLocked(a *attempt) {
 	if m == nil || !ok {
 		return
 	}
+	m.attempt = a
 	if m.historyEpoch != s.epoch {
 		m.history = make(map[string][]bool)
 		m.historyEpoch = s.epoch
@@ -505,7 +595,17 @@ func (s *Session) autoPass(ctx context.Context, r selector, m *autoConfig, activ
 	probe := func(parent context.Context, tag string, results chan<- autoProbeResult) {
 		check, cancel := context.WithTimeout(parent, 3*time.Second)
 		defer cancel()
-		latency, err := r.Probe(check, tag, m.url, m.status)
+		var latency time.Duration
+		var err error
+		if m.attempt != nil {
+			var nativeDone <-chan struct{}
+			latency, err, nativeDone = s.probeShared(check, m.attempt, r, m.balancer, tag, m.url, m.status)
+			if check.Err() != nil {
+				<-nativeDone
+			} // No next AUTO wave while a native slot is occupied.
+		} else {
+			latency, err = r.Probe(check, tag, m.url, m.status)
+		}
 		results <- autoProbeResult{tag: tag, latency: latency, err: err, completed: check.Err() == nil && parent.Err() == nil}
 	}
 	timedOut := false

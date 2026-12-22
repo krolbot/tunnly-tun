@@ -184,6 +184,13 @@ class TunnelSession internal constructor(private val native: Session) {
             result.networkEpoch, result.engineGeneration, result.selectionGeneration, result.pinReleased)
     }
 
+    /** One bounded retry after an address-level 204 did not restore the system TUN. */
+    fun signalAutoTunFailed(epoch: Long, remainingMs: Long): TunnelAutoResult = nativeCall {
+        val result = native.signalAutoTunFailed(epoch, remainingMs)
+        TunnelAutoResult(result.outcome, result.selectedOutbound.ifEmpty { null },
+            result.networkEpoch, result.engineGeneration, result.selectionGeneration, result.pinReleased)
+    }
+
     fun stopAutoForSelection(epoch: Long, generation: Long, selectionGeneration: Long) {
         nativeCall { native.stopAutoForSelection(epoch, generation, selectionGeneration) }
     }

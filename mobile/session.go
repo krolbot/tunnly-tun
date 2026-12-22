@@ -212,6 +212,7 @@ type Session struct {
 	auto        *autoConfig
 	autoVersion int64
 	manual      bool
+	probes      map[probeKey]*sharedProbe
 	replacement *replacement
 	traffic     *packetTraffic
 	diagnostics *Diagnostics
