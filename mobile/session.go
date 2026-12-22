@@ -210,6 +210,7 @@ type Session struct {
 	done        chan struct{}
 	state       sessionState
 	auto        *autoConfig
+	autoVersion int64
 	manual      bool
 	replacement *replacement
 	traffic     *packetTraffic

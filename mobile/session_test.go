@@ -420,6 +420,7 @@ func TestAutoSelectionIgnoresManualProbe(t *testing.T) {
 type selectorRuntime struct {
 	mu        sync.Mutex
 	overrides []string
+	override  func(string) error
 	tags      []string
 	probe     func(context.Context, string) error
 }
@@ -434,6 +435,11 @@ func (r *selectorRuntime) Candidates(string) ([]string, error) {
 func (r *selectorRuntime) Override(_ string, tag string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.override != nil {
+		if err := r.override(tag); err != nil {
+			return err
+		}
+	}
 	r.overrides = append(r.overrides, tag)
 	return nil
 }
@@ -486,7 +492,7 @@ func TestLateAutoResultCannotOverride(t *testing.T) {
 				switch action {
 				case "disable":
 					err = s.StopAuto()
-					want = 1 // Only the explicit restore of the profile strategy.
+					want = 0 // No selected pin was installed.
 				case "offline":
 					err = s.UpdateNetwork(1, nil)
 				case "stop":
@@ -523,11 +529,11 @@ func TestAutoSearchKeepsSelectionAndResumesPastDeadline(t *testing.T) {
 		if err := json.Unmarshal([]byte(s.State()), &state); err != nil {
 			t.Fatal(err)
 		}
-		if state.Selected != "a" || state.AutoStatus != code(engine.ErrNoCandidate) {
-			t.Fatalf("failed search lost A: %s", s.State())
+		if state.Selected != "a" || state.AutoStatus != autoTimeoutWithUntried {
+			t.Fatalf("deadline with untried candidates lost its distinction: %s", s.State())
 		}
 		// Allow the retry interval, A reconfirmation, and a probe before G.
-		time.Sleep(15 * time.Second)
+		time.Sleep(20 * time.Second)
 		synctest.Wait()
 		if got := r.overrideTargets(); len(got) != 2 || got[1] != "g" {
 			t.Fatalf("search did not resume after the last candidate: %v", got)
