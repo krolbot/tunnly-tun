@@ -212,6 +212,7 @@ type Session struct {
 	auto        *autoConfig
 	autoVersion int64
 	manual      bool
+	autoNative  int // physical AUTO requests, including cancelled requests still inside Probe
 	probes      map[probeKey]*sharedProbe
 	replacement *replacement
 	traffic     *packetTraffic

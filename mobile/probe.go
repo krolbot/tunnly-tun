@@ -45,6 +45,10 @@ type sharedProbe struct {
 // The native request belongs to the attempt, not to whichever waiter arrived first.
 // Each waiter can leave independently; the last departure cancels the request.
 func (s *Session) probeShared(ctx context.Context, a *attempt, r selector, balancer, tag, raw string, status int) (time.Duration, error, <-chan struct{}, bool) {
+	return s.probeSharedOwned(ctx, a, r, balancer, tag, raw, status, false)
+}
+
+func (s *Session) probeSharedOwned(ctx context.Context, a *attempt, r selector, balancer, tag, raw string, status int, automatic bool) (time.Duration, error, <-chan struct{}, bool) {
 	s.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		s.mu.Unlock()
@@ -58,6 +62,15 @@ func (s *Session) probeShared(ctx context.Context, a *attempt, r selector, balan
 	}
 	p := s.probes[key]
 	if p == nil {
+		if automatic {
+			if s.autoNative >= 2 {
+				s.mu.Unlock()
+				done := make(chan struct{})
+				close(done)
+				return 0, engine.ErrBusy, done, false
+			}
+			s.autoNative++
+		}
 		nativeCtx, cancel := context.WithCancel(a.ctx)
 		p = &sharedProbe{done: make(chan struct{}), cancel: cancel}
 		s.probes[key] = p
@@ -65,6 +78,9 @@ func (s *Session) probeShared(ctx context.Context, a *attempt, r selector, balan
 			p.latency, p.err = r.Probe(nativeCtx, tag, raw, status)
 			cancel()
 			s.mu.Lock()
+			if automatic {
+				s.autoNative--
+			}
 			if s.probes[key] == p {
 				delete(s.probes, key)
 			}
@@ -284,7 +300,7 @@ func (s *Session) StartAuto(balancer, raw string, status int) error {
 	if len(tags) < 2 {
 		return engine.ErrUnsupported
 	}
-	if s.auto != nil || len(a.overrides) > 0 {
+	if s.auto != nil || s.autoNative > 0 || len(a.overrides) > 0 {
 		return engine.ErrBusy
 	}
 	s.auto = &autoConfig{balancer: balancer, url: raw, status: status, wake: make(chan struct{}, 1), history: make(map[string][]bool), historyEpoch: s.epoch}
@@ -608,7 +624,7 @@ func (s *Session) autoPass(ctx context.Context, r selector, m *autoConfig, activ
 		if m.attempt != nil {
 			var nativeDone <-chan struct{}
 			var retained bool
-			latency, err, nativeDone, retained = s.probeShared(check, m.attempt, r, m.balancer, tag, m.url, m.status)
+			latency, err, nativeDone, retained = s.probeSharedOwned(check, m.attempt, r, m.balancer, tag, m.url, m.status, true)
 			if check.Err() != nil && !retained {
 				<-nativeDone
 			} // Do not reuse an AUTO slot until its native request returns.
@@ -622,6 +638,9 @@ func (s *Session) autoPass(ctx context.Context, r selector, m *autoConfig, activ
 		result := make(chan autoProbeResult, 1)
 		probe(ctx, active, result)
 		got := <-result
+		if errors.Is(got.err, engine.ErrBusy) {
+			return "", autoInterruptedNotRecheck
+		}
 		if got.completed {
 			m.record(got.tag, got.err == nil)
 		} else {
@@ -635,10 +654,19 @@ func (s *Session) autoPass(ctx context.Context, r selector, m *autoConfig, activ
 		if ctx.Err() != nil {
 			return "", autoTimeoutWithUntried
 		}
+		free := 2
+		if m.attempt != nil {
+			s.mu.Lock()
+			free -= s.autoNative
+			s.mu.Unlock()
+		}
+		if free == 0 {
+			return "", autoInterruptedNotRecheck
+		}
 		wave, cancel := context.WithTimeout(ctx, 3*time.Second)
 		results := make(chan autoProbeResult, 2)
 		count := 0
-		for i < len(tags) && count < 2 {
+		for i < len(tags) && count < free {
 			tag := tags[i]
 			i++
 			if tag == active || tag == rejected {
@@ -650,6 +678,10 @@ func (s *Session) autoPass(ctx context.Context, r selector, m *autoConfig, activ
 		var winners []autoProbeResult
 		for j := 0; j < count; j++ {
 			got := <-results // Do not admit another pass while a native Probe owns a slot.
+			if errors.Is(got.err, engine.ErrBusy) {
+				timedOut = true
+				continue
+			}
 			if got.completed {
 				m.record(got.tag, got.err == nil)
 				if got.err == nil {
