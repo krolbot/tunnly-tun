@@ -131,6 +131,7 @@ func TestAutoSelectionSwitchesManagedXHTTPToGRPCWithoutRestart(t *testing.T) {
 	})
 	xhttpRequests.Store(0)
 	grpcRequests.Store(0)
+	grpcStatus.Store(http.StatusServiceUnavailable) // Start with A as the only 204.
 	link.calls.Store(0)
 	pipe, err := NewPacketPipe(1500)
 	if err != nil {
@@ -148,6 +149,7 @@ func TestAutoSelectionSwitchesManagedXHTTPToGRPCWithoutRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := waitManagedAutoSelected(t, session, "out-a-xhttp", 5*time.Second, &link.calls, xhttpRequests)
+	grpcStatus.Store(http.StatusNoContent)
 	// Force a scheduled pass into an unresponsive A. The host signal must
 	// cancel it and select B within its own six-second window, not 12+6.
 	gate.block.Store(true)

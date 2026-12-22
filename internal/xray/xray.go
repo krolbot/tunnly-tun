@@ -4,6 +4,7 @@ package xray
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -50,6 +51,9 @@ type Profile struct {
 	inbound   inbound
 	balancers map[string][]string
 	fallbacks map[string]string
+	managed   string
+	protocols map[string]string
+	order     map[string]int
 }
 
 type inbound struct {
@@ -163,15 +167,49 @@ func Prepare(raw, assets string) (*Profile, error) {
 			FallbackTag string
 		}
 		Rules []struct {
+			Type        string
+			Network     string
+			OutboundTag string
+			Domain      json.RawMessage
+			IP          json.RawMessage
+			Port        json.RawMessage
 			BalancerTag string
 			InboundTag  []string
 		}
+		Script json.RawMessage
 	}
 	if v := document["routing"]; len(v) > 0 && json.Unmarshal(v, &routingConfig) != nil {
 		return nil, configError("routing")
 	}
 	balancers := make(map[string][]string)
 	fallbacks := make(map[string]string)
+	managed := ""
+	// An unconditional first TCP rule owns the effective TUN path; later
+	// rules cannot supersede it. A script or unknown rule is not proof.
+	if len(routingConfig.Script) == 0 || string(routingConfig.Script) == "null" {
+		for _, rule := range routingConfig.Rules {
+			if len(rule.InboundTag) > 0 && !slices.Contains(rule.InboundTag, meta.tag) {
+				continue
+			}
+			if rule.Network != "" && rule.Network != "tcp" {
+				continue
+			}
+			if rule.Type == "field" && len(rule.Domain) == 0 && len(rule.IP) == 0 && len(rule.Port) == 0 && rule.OutboundTag == "" {
+				managed = rule.BalancerTag
+			}
+			break
+		}
+	}
+	protocols := make(map[string]string)
+	order := make(map[string]int)
+	var outbounds []struct{ Tag, Protocol string }
+	if err := json.Unmarshal(document["outbounds"], &outbounds); err != nil {
+		return nil, configError("outbounds")
+	}
+	for i, outbound := range outbounds {
+		protocols[outbound.Tag] = outbound.Protocol
+		order[outbound.Tag] = i
+	}
 	for _, rule := range routingConfig.Rules {
 		if rule.BalancerTag == "" || (len(rule.InboundTag) > 0 && !slices.Contains(rule.InboundTag, meta.tag)) {
 			continue
@@ -199,7 +237,13 @@ func Prepare(raw, assets string) (*Profile, error) {
 			return nil, err
 		}
 	}
-	return &Profile{raw: encoded, assets: assets, inbound: meta, balancers: balancers, fallbacks: fallbacks}, nil
+	if _, ok := balancers[managed]; !ok {
+		managed = ""
+	}
+	if fallbacks[managed] != "" {
+		managed = ""
+	}
+	return &Profile{raw: encoded, assets: assets, inbound: meta, balancers: balancers, fallbacks: fallbacks, managed: managed, protocols: protocols, order: order}, nil
 }
 
 func validateOutbounds(document map[string]json.RawMessage) error {
@@ -876,6 +920,27 @@ func (r *Runtime) Candidates(balancer string) ([]string, error) {
 	candidates = slices.Clone(candidates)
 	slices.Sort(candidates)
 	return slices.Compact(candidates), nil
+}
+
+// ManagedCandidates gates AUTO on a single effective TUN/TCP balancer and
+// proxy-only members. Manual measurement does not depend on this route gate.
+func (r *Runtime) ManagedCandidates(balancer string) ([]string, error) {
+	if balancer == "" || r.profile.managed != balancer {
+		return nil, engine.ErrUnsupported
+	}
+	tags, err := r.Candidates(balancer)
+	if err != nil {
+		return nil, err
+	}
+	for _, tag := range tags {
+		switch r.profile.protocols[tag] {
+		case "vless", "vmess", "trojan", "shadowsocks", "socks", "http":
+		default:
+			return nil, engine.ErrUnsupported
+		}
+	}
+	slices.SortFunc(tags, func(a, b string) int { return cmp.Compare(r.profile.order[a], r.profile.order[b]) })
+	return tags, nil
 }
 
 // Override pins a balancer to a verified outbound. An empty tag restores its profile strategy.

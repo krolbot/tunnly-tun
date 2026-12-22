@@ -2,9 +2,11 @@
 package mobile
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/krolbot/tunnly-tun/internal/engine"
@@ -12,6 +14,7 @@ import (
 
 type selector interface {
 	Candidates(string) ([]string, error)
+	ManagedCandidates(string) ([]string, error)
 	Override(string, string) error
 	Probe(context.Context, string, string, int) (time.Duration, error)
 }
@@ -110,6 +113,7 @@ const (
 	autoUnmanaged             = "unmanaged"
 	autoCancelled             = "cancel"
 	autoBusy                  = "BUSY"
+	autoTunNotConfirmed       = "tun_not_confirmed"
 )
 
 type autoRequest struct {
@@ -128,6 +132,9 @@ type autoConfig struct {
 	passCancel    context.CancelFunc // guarded by Session.mu
 	version       int64              // fences a pass before its Probe returns
 	pending       *autoRequest
+	rejected      string
+	history       map[string][]bool
+	historyEpoch  int64
 }
 
 // SetBalancerOverride pins an outbound in the expected running generation.
@@ -167,7 +174,7 @@ func (s *Session) SetBalancerOverride(balancer, outboundTag string, expectedGene
 }
 
 func (s *Session) StartAuto(balancer, raw string, status int) error {
-	if balancer == "" || !validProbe(raw, status) {
+	if balancer == "" || status != 204 || !validProbe(raw, status) {
 		return engine.ErrConfig
 	}
 	s.mu.Lock()
@@ -176,17 +183,20 @@ func (s *Session) StartAuto(balancer, raw string, status int) error {
 	if e != nil {
 		return e
 	}
-	tags, e := r.Candidates(balancer)
+	tags, e := r.ManagedCandidates(balancer)
 	if e != nil {
+		if errors.Is(e, engine.ErrNoCandidate) || errors.Is(e, engine.ErrUnsupported) {
+			return engine.ErrUnsupported
+		}
 		return publicError(e)
 	}
 	if len(tags) < 2 {
-		return engine.ErrConfig
+		return engine.ErrUnsupported
 	}
 	if s.auto != nil || len(a.overrides) > 0 {
 		return engine.ErrBusy
 	}
-	s.auto = &autoConfig{balancer: balancer, url: raw, status: status, wake: make(chan struct{}, 1)}
+	s.auto = &autoConfig{balancer: balancer, url: raw, status: status, wake: make(chan struct{}, 1), history: make(map[string][]bool), historyEpoch: s.epoch}
 	s.launchAutoLocked(a)
 	return nil
 }
@@ -196,6 +206,16 @@ func (s *Session) StartAuto(balancer, raw string, status int) error {
 // deadline. The host retains 12s for two HEADs and 2s for a safe reserve start.
 // This call blocks off the UI thread for at most min(6s, remainingMs-14s).
 func (s *Session) SignalAuto(epoch int64, remainingMs int) (*AutoResult, error) {
+	return s.signalAuto(epoch, remainingMs, false)
+}
+
+// SignalAutoTunFailed is the one bounded retry after an address-level 204
+// failed the host's fresh TUN check. It does not penalize that outbound.
+func (s *Session) SignalAutoTunFailed(epoch int64, remainingMs int) (*AutoResult, error) {
+	return s.signalAuto(epoch, remainingMs, true)
+}
+
+func (s *Session) signalAuto(epoch int64, remainingMs int, tunFailed bool) (*AutoResult, error) {
 	if remainingMs <= 0 || remainingMs > 120000 || epoch < 0 {
 		return nil, engine.ErrConfig
 	}
@@ -230,6 +250,11 @@ func (s *Session) SignalAuto(epoch int64, remainingMs int) (*AutoResult, error) 
 		result.Outcome = autoTimeoutWithUntried
 		s.mu.Unlock()
 		return &result, nil
+	}
+	if tunFailed {
+		m.rejected = s.state.Selected
+	} else {
+		m.rejected = ""
 	}
 	ctx, cancel := context.WithDeadline(a.ctx, received.Add(budget))
 	req := &autoRequest{ctx: ctx, cancel: cancel, done: make(chan struct{}), result: result}
@@ -327,6 +352,11 @@ func (s *Session) launchAutoLocked(a *attempt) {
 	if m == nil || !ok {
 		return
 	}
+	if m.historyEpoch != s.epoch {
+		m.history = make(map[string][]bool)
+		m.historyEpoch = s.epoch
+	}
+	m.rejected = ""
 	ctx, cancel := context.WithCancel(a.ctx)
 	m.cancel = cancel
 	s.state.AutoStatus = "searching"
@@ -338,7 +368,6 @@ func (s *Session) launchAutoLocked(a *attempt) {
 // before it can commit, then waits for that pass to release its native Probe.
 func (s *Session) autoLoop(ctx context.Context, a *attempt, m *autoConfig, r selector) {
 	var active string
-	pos := 0
 	for ctx.Err() == nil {
 		s.mu.Lock()
 		req := m.pending
@@ -367,12 +396,24 @@ func (s *Session) autoLoop(ctx context.Context, a *attempt, m *autoConfig, r sel
 		}
 		pass, cancel := context.WithTimeout(parent, window)
 		m.passCancel = cancel
+		rejected := m.rejected
+		m.rejected = ""
 		s.mu.Unlock()
 
-		tag, outcome := s.autoPass(pass, r, m, active, req != nil, &pos)
+		tag, outcome := s.autoPass(pass, r, m, active, rejected)
 		cancel()
 		s.mu.Lock()
 		m.passCancel = nil
+		if s.auto == m && s.current == a && s.state.Status == running && m.version == version && ctx.Err() == nil && tag == "" && s.state.Selected != "" && (outcome == autoExhausted || outcome == autoTunNotConfirmed || (outcome == autoTimeoutWithUntried && active != "")) {
+			// A failed or locally timed-out current may not leave its old pin in place.
+			if err := r.Override(m.balancer, ""); err != nil {
+				outcome = code(engine.ErrUnconfirmed)
+				s.closing = true
+				s.invalidateLocked(stopping)
+			} else {
+				s.state.Selected, active = "", ""
+			}
+		}
 		valid := s.auto == m && s.current == a && s.state.Status == running && m.version == version && ctx.Err() == nil
 		if valid && (req == nil || (m.pending == req && req.ctx.Err() == nil)) {
 			if tag != "" {
@@ -385,15 +426,6 @@ func (s *Session) autoLoop(ctx context.Context, a *attempt, m *autoConfig, r sel
 				}
 				if tag != "" {
 					active = tag
-				}
-			} else if outcome == autoExhausted && s.state.Selected != "" {
-				// An exhausted pass must not retain an unverified old pin.
-				if err := r.Override(m.balancer, ""); err != nil {
-					outcome = code(engine.ErrUnconfirmed)
-					s.closing = true
-					s.invalidateLocked(stopping)
-				} else {
-					s.state.Selected, active = "", ""
 				}
 			}
 			if s.state.Status == running {
@@ -452,47 +484,116 @@ func (s *Session) finishAutoLocked(m *autoConfig, req *autoRequest, outcome, tag
 	close(req.done)
 }
 
-func (s *Session) autoPass(ctx context.Context, r selector, m *autoConfig, active string, urgent bool, pos *int) (string, string) {
-	tags, err := r.Candidates(m.balancer)
+type autoProbeResult struct {
+	tag       string
+	latency   time.Duration
+	err       error
+	completed bool
+}
+
+func (s *Session) autoPass(ctx context.Context, r selector, m *autoConfig, active, rejected string) (string, string) {
+	tags, err := r.ManagedCandidates(m.balancer)
 	if err != nil {
+		if errors.Is(err, engine.ErrNoCandidate) || errors.Is(err, engine.ErrUnsupported) {
+			return "", autoUnmanaged
+		}
 		return "", code(err)
 	}
 	if len(tags) < 2 {
 		return "", autoUnmanaged
 	}
-	check := func(parent context.Context, tag string) bool {
-		c, cancel := context.WithTimeout(parent, 3*time.Second)
+	probe := func(parent context.Context, tag string, results chan<- autoProbeResult) {
+		check, cancel := context.WithTimeout(parent, 3*time.Second)
 		defer cancel()
-		_, err := r.Probe(c, tag, m.url, m.status)
-		return err == nil && c.Err() == nil
+		latency, err := r.Probe(check, tag, m.url, m.status)
+		results <- autoProbeResult{tag: tag, latency: latency, err: err, completed: check.Err() == nil && parent.Err() == nil}
 	}
-	if active != "" && !urgent {
-		if check(ctx, active) || (ctx.Err() == nil && check(ctx, active)) {
+	timedOut := false
+	if active != "" && active != rejected && slices.Contains(tags, active) {
+		result := make(chan autoProbeResult, 1)
+		probe(ctx, active, result)
+		got := <-result
+		if got.completed {
+			m.record(got.tag, got.err == nil)
+		} else {
+			timedOut = true
+		}
+		if got.err == nil && got.completed {
 			return active, autoSelected
 		}
 	}
-	search := ctx
-	// shortcut: urgent probes are sequential until bounded waves land in 2.2.
-	if !urgent {
-		var cancel context.CancelFunc
-		search, cancel = context.WithTimeout(ctx, 12*time.Second)
-		defer cancel()
-	}
-	for range tags {
-		if search.Err() != nil {
+	for i := 0; i < len(tags); {
+		if ctx.Err() != nil {
 			return "", autoTimeoutWithUntried
 		}
-		tag := tags[*pos%len(tags)]
-		*pos = (*pos + 1) % len(tags)
-		if tag == active {
-			continue
+		wave, cancel := context.WithTimeout(ctx, 3*time.Second)
+		results := make(chan autoProbeResult, 2)
+		count := 0
+		for i < len(tags) && count < 2 {
+			tag := tags[i]
+			i++
+			if tag == active || tag == rejected {
+				continue
+			}
+			count++
+			go probe(wave, tag, results)
 		}
-		if check(search, tag) {
-			return tag, autoSelected
+		var winners []autoProbeResult
+		for j := 0; j < count; j++ {
+			got := <-results // Do not admit another pass while a native Probe owns a slot.
+			if got.completed {
+				m.record(got.tag, got.err == nil)
+				if got.err == nil {
+					winners = append(winners, got)
+				}
+			} else {
+				timedOut = true
+			}
+		}
+		cancel()
+		if len(winners) > 0 {
+			slices.SortFunc(winners, func(a, b autoProbeResult) int {
+				ah, bh := m.failures(a.tag), m.failures(b.tag)
+				if (ah == 0) != (bh == 0) {
+					if ah == 0 {
+						return -1
+					}
+					return 1
+				}
+				if ah != bh {
+					return cmp.Compare(ah, bh)
+				}
+				if a.latency != b.latency {
+					return cmp.Compare(a.latency, b.latency)
+				}
+				return cmp.Compare(slices.Index(tags, a.tag), slices.Index(tags, b.tag))
+			})
+			return winners[0].tag, autoSelected
 		}
 	}
-	if search.Err() != nil || (urgent && active != "") {
+	if ctx.Err() != nil || timedOut {
 		return "", autoTimeoutWithUntried
 	}
+	if rejected != "" {
+		return "", autoTunNotConfirmed
+	}
 	return "", autoExhausted
+}
+
+func (m *autoConfig) record(tag string, success bool) {
+	h := append(m.history[tag], success)
+	if len(h) > 3 {
+		h = h[len(h)-3:]
+	}
+	m.history[tag] = h
+}
+
+func (m *autoConfig) failures(tag string) int {
+	n := 0
+	for _, success := range m.history[tag] {
+		if !success {
+			n++
+		}
+	}
+	return n
 }

@@ -3,9 +3,11 @@ package mobile
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/krolbot/tunnly-tun/internal/engine"
@@ -30,6 +32,7 @@ func TestSignalAutoDoesNotOverlapUninterruptiblePass(t *testing.T) {
 	}}
 	s := startTestSelector(t, r)
 	waitSelected(t, s, "out-a")
+	bCalls.Store(false)
 	block.Store(true)
 	s.mu.Lock()
 	select {
@@ -58,6 +61,9 @@ func TestSignalAutoDeadlineCancelAndBusy(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	var failB atomic.Bool
 	r := &selectorRuntime{probe: func(ctx context.Context, tag string) error {
+		if tag == "out-a" && failB.Load() {
+			return engine.ErrProbe
+		}
 		if tag == "out-b" && failB.Load() {
 			select {
 			case entered <- struct{}{}:
@@ -103,8 +109,12 @@ func TestSignalAutoDeadlineCancelAndBusy(t *testing.T) {
 
 func TestStopAutoCancelsPendingSignalAndClearsPin(t *testing.T) {
 	entered := make(chan struct{}, 1)
+	var failA atomic.Bool
 	r := &selectorRuntime{probe: func(ctx context.Context, tag string) error {
-		if tag == "out-b" {
+		if tag == "out-a" && failA.Load() {
+			return engine.ErrProbe
+		}
+		if tag == "out-b" && failA.Load() {
 			select {
 			case entered <- struct{}{}:
 			default:
@@ -116,6 +126,7 @@ func TestStopAutoCancelsPendingSignalAndClearsPin(t *testing.T) {
 	}}
 	s := startTestSelector(t, r)
 	waitSelected(t, s, "out-a")
+	failA.Store(true)
 	result := make(chan *AutoResult, 1)
 	go func() { got, _ := s.SignalAuto(0, 20000); result <- got }()
 	select {
@@ -200,6 +211,40 @@ func TestSignalAutoUnmanagedWithoutStart(t *testing.T) {
 	if result, err := s.SignalAuto(0, 20000); err != nil || result.Outcome != autoBusy {
 		t.Fatalf("manual override: %+v %v", result, err)
 	}
+}
+
+func TestAutoLocalTimeoutReleasesDeadPin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var failing atomic.Bool
+		r := &selectorRuntime{probe: func(ctx context.Context, tag string) error {
+			if !failing.Load() {
+				return nil
+			}
+			if tag == "out-b" {
+				return engine.ErrProbe
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		s := startTestSelector(t, r)
+		waitSelected(t, s, "out-a")
+		failing.Store(true)
+		s.mu.Lock()
+		s.auto.wake <- struct{}{}
+		s.mu.Unlock()
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		var state sessionState
+		if err := json.Unmarshal([]byte(s.State()), &state); err != nil {
+			t.Fatal(err)
+		}
+		if state.Selected != "" || state.AutoStatus != autoTimeoutWithUntried {
+			t.Fatalf("local timeout retained pin: %s", s.State())
+		}
+		if got := r.overrideTargets(); len(got) != 2 || got[1] != "" {
+			t.Fatalf("native pin not released: %v", got)
+		}
+	})
 }
 
 func TestAutoExhaustionClearsDeadPin(t *testing.T) {
