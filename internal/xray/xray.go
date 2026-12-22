@@ -297,14 +297,16 @@ func Prepare(raw, assets string) (*Profile, error) {
 			if group.Tag == managed {
 				continue
 			}
-			if managedFallback != "" && group.FallbackTag == managedFallback {
+			if (managedFallback != "" && group.FallbackTag == managedFallback) ||
+				slices.ContainsFunc(balancers[managed], func(normal string) bool { return strings.HasPrefix(group.FallbackTag, normal) }) {
 				managed = ""
 				break
 			}
 			for _, prefix := range group.Selector {
-				if slices.ContainsFunc(balancers[managed], func(normal string) bool {
-					return strings.HasPrefix(prefix, normal) || strings.HasPrefix(normal, prefix)
-				}) {
+				if (managedFallback != "" && strings.HasPrefix(managedFallback, prefix)) ||
+					slices.ContainsFunc(balancers[managed], func(normal string) bool {
+						return strings.HasPrefix(prefix, normal) || strings.HasPrefix(normal, prefix)
+					}) {
 					managed = ""
 					break
 				}
@@ -834,6 +836,7 @@ type Runtime struct {
 	trace           atomic.Pointer[flowtrace.Capture]
 	traceIDs        atomic.Uint64
 	tracedOutbounds sync.Map // *session.Outbound -> *flowtrace.Handle
+	routeFlows      sync.Map // *session.Inbound -> observation at TUN acceptance
 	routeMu         sync.Mutex
 	autoRoute       *autoRouteObservation
 
@@ -1366,13 +1369,20 @@ func (h *packetHandler) HandleConnection(connection xnet.Conn, destination xnet.
 	defer connection.Close()
 
 	source := xnet.DestinationFromAddr(connection.RemoteAddr())
-	ctx := session.ContextWithInbound(h.ctx, &session.Inbound{
+	tunInbound := &session.Inbound{
 		Name:          "tun",
 		Tag:           h.runtime.inbound.tag,
 		CanSpliceCopy: 3,
 		Source:        source,
 		User:          &protocol.MemoryUser{Level: h.runtime.inbound.level},
-	})
+	}
+	h.runtime.routeMu.Lock()
+	if h.runtime.autoRoute != nil {
+		h.runtime.routeFlows.Store(tunInbound, h.runtime.autoRoute)
+		defer h.runtime.routeFlows.Delete(tunInbound)
+	}
+	h.runtime.routeMu.Unlock()
+	ctx := session.ContextWithInbound(h.ctx, tunInbound)
 	ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: h.runtime.inbound.sniffing})
 	ctx = session.SubContextFromMuxInbound(ctx)
 	if diagnostics.FromContext(ctx).Enabled("debug") {

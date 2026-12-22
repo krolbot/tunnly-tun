@@ -119,7 +119,8 @@ func (r *Runtime) observeAutoRoute(ctx routing.Context, route routing.Route, err
 	r.routeMu.Lock()
 	defer r.routeMu.Unlock()
 	o := r.autoRoute
-	if o == nil || input.Inbound.Tag != r.inbound.tag || input.Inbound.Name != "tun" ||
+	accepted, _ := r.routeFlows.Load(input.Inbound)
+	if o == nil || accepted != o || input.Inbound.Tag != r.inbound.tag || input.Inbound.Name != "tun" ||
 		input.Outbound.Target.Network != xnet.Network_TCP || input.Outbound.Target.Port != o.port ||
 		input.Outbound.Target.Address == nil || !input.Outbound.Target.Address.Family().IsIP() ||
 		!input.Inbound.Source.IsValid() || input.Outbound.RouteTarget.Address == nil ||
