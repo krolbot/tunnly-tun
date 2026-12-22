@@ -37,6 +37,7 @@ import (
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
+	routingsession "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/infra/conf"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	tun "github.com/xtls/xray-core/proxy/tun"
@@ -46,14 +47,15 @@ import (
 
 // Profile is an Xray JSON profile prepared for a host-owned packet tunnel.
 type Profile struct {
-	raw       []byte
-	assets    string
-	inbound   inbound
-	balancers map[string][]string
-	fallbacks map[string]string
-	managed   string
-	protocols map[string]string
-	order     map[string]int
+	raw             []byte
+	assets          string
+	inbound         inbound
+	balancers       map[string][]string
+	fallbacks       map[string]string
+	managed         string
+	managedFallback string
+	protocols       map[string]string
+	order           map[string]int
 }
 
 type inbound struct {
@@ -175,17 +177,18 @@ func Prepare(raw, assets string) (*Profile, error) {
 	balancers := make(map[string][]string)
 	fallbacks := make(map[string]string)
 	managed := ""
-	// Only the first applicable TCP rule can prove ownership of the TUN route.
-	// Unknown predicates may match, but cannot prove an unconditional balancer.
+	// A conditional rule may precede the normal tail. The native router gates
+	// each AUTO target below, so we never skip a matching direct exception.
 	if len(routingConfig.Script) == 0 || string(routingConfig.Script) == "null" {
 		for _, raw := range routingConfig.Rules {
 			var rule struct {
-				Type, BalancerTag string
-				InboundTag        []string
-				Network           *conf.NetworkList
+				Type, BalancerTag, OutboundTag string
+				InboundTag                     []string
+				Network                        *conf.NetworkList
 			}
 			var fields map[string]json.RawMessage
 			if json.Unmarshal(raw, &rule) != nil || json.Unmarshal(raw, &fields) != nil {
+				managed = ""
 				break
 			}
 			if len(rule.InboundTag) > 0 && !slices.Contains(rule.InboundTag, meta.tag) {
@@ -194,18 +197,20 @@ func Prepare(raw, assets string) (*Profile, error) {
 			if !slices.Contains(rule.Network.Build(), xnet.Network_TCP) {
 				continue
 			}
-			unconditional := rule.Type == "field" && rule.BalancerTag != ""
+			unconditional := rule.Type == "field"
 			for key := range fields {
 				switch strings.ToLower(key) {
-				case "type", "inboundtag", "network", "balancertag", "ruletag":
+				case "type", "inboundtag", "network", "balancertag", "outboundtag", "ruletag":
 				default:
 					unconditional = false
 				}
 			}
 			if unconditional {
-				managed = rule.BalancerTag
+				if rule.OutboundTag == "" {
+					managed = rule.BalancerTag
+				}
+				break
 			}
-			break
 		}
 	}
 	protocols := make(map[string]string)
@@ -252,10 +257,111 @@ func Prepare(raw, assets string) (*Profile, error) {
 	if _, ok := balancers[managed]; !ok {
 		managed = ""
 	}
-	if fallbacks[managed] != "" {
-		managed = ""
+	if managed != "" {
+		for _, raw := range routingConfig.Rules {
+			var rule struct{ OutboundTag string }
+			_ = json.Unmarshal(raw, &rule)
+			if slices.ContainsFunc(balancers[managed], func(prefix string) bool { return strings.HasPrefix(rule.OutboundTag, prefix) }) {
+				managed = ""
+				break
+			}
+		}
 	}
-	return &Profile{raw: encoded, assets: assets, inbound: meta, balancers: balancers, fallbacks: fallbacks, managed: managed, protocols: protocols, order: order}, nil
+	managedFallback := ""
+	if fallback := fallbacks[managed]; fallback != "" {
+		if protocols[fallback] == "loopback" && safeLoopbackFallback(fallback, meta.tag, document["outbounds"], routingConfig.Rules, routingConfig.Balancers, balancers[managed]) {
+			managedFallback = fallback
+		} else {
+			managed = ""
+		}
+	}
+	return &Profile{raw: encoded, assets: assets, inbound: meta, balancers: balancers, fallbacks: fallbacks, managed: managed, managedFallback: managedFallback, protocols: protocols, order: order}, nil
+}
+
+// A fallback is manageable only when its first TCP redispatch unconditionally
+// reaches a disjoint proxy-only group; that group's direct fallback stays Xray-owned.
+func safeLoopbackFallback(tag, primaryInbound string, rawOutbounds json.RawMessage, rules []json.RawMessage, balancers []struct {
+	Tag         string
+	Selector    []string
+	FallbackTag string
+}, primary []string) bool {
+	var outbounds []struct {
+		Tag, Protocol string
+		Settings      struct{ InboundTag string }
+	}
+	if json.Unmarshal(rawOutbounds, &outbounds) != nil {
+		return false
+	}
+	var inbound string
+	for _, item := range outbounds {
+		if item.Tag == tag {
+			inbound = item.Settings.InboundTag
+		}
+	}
+	if inbound == "" || inbound == primaryInbound {
+		return false
+	}
+	for _, raw := range rules {
+		var rule struct {
+			Type, BalancerTag string
+			InboundTag        []string
+			Network           *conf.NetworkList
+		}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &rule) != nil || json.Unmarshal(raw, &fields) != nil {
+			return false
+		}
+		if len(rule.InboundTag) > 0 && !slices.Contains(rule.InboundTag, inbound) {
+			continue
+		}
+		if !slices.Contains(rule.Network.Build(), xnet.Network_TCP) {
+			continue
+		}
+		if rule.Type != "field" || len(rule.InboundTag) != 1 || rule.InboundTag[0] != inbound || rule.BalancerTag == "" {
+			return false
+		}
+		for key := range fields {
+			switch strings.ToLower(key) {
+			case "type", "inboundtag", "network", "balancertag", "ruletag":
+			default:
+				return false
+			}
+		}
+		for _, group := range balancers {
+			if group.Tag != rule.BalancerTag || group.Tag == "" || group.Tag == tag {
+				continue
+			}
+			if group.FallbackTag != "" {
+				var direct bool
+				for _, outbound := range outbounds {
+					if outbound.Tag == group.FallbackTag && outbound.Protocol == "freedom" {
+						direct = true
+					}
+				}
+				if !direct {
+					return false
+				}
+			}
+			matched := 0
+			for _, outbound := range outbounds {
+				if !slices.ContainsFunc(group.Selector, func(prefix string) bool { return strings.HasPrefix(outbound.Tag, prefix) }) {
+					continue
+				}
+				if outbound.Tag == tag || slices.ContainsFunc(primary, func(prefix string) bool { return strings.HasPrefix(outbound.Tag, prefix) }) {
+					return false
+				}
+				switch outbound.Protocol {
+				case "vless", "vmess", "trojan", "shadowsocks", "socks", "http":
+					matched++
+				default:
+					return false
+				}
+			}
+			return matched > 0
+		}
+		return false
+	}
+	return false
 }
 
 func validateOutbounds(document map[string]json.RawMessage) error {
@@ -950,8 +1056,45 @@ func (r *Runtime) ManagedCandidates(balancer string) ([]string, error) {
 		default:
 			return nil, engine.ErrUnsupported
 		}
+		for group, filters := range r.profile.balancers {
+			if group != balancer && slices.ContainsFunc(filters, func(prefix string) bool { return strings.HasPrefix(tag, prefix) }) {
+				return nil, engine.ErrUnsupported
+			}
+		}
 	}
 	slices.SortFunc(tags, func(a, b string) int { return cmp.Compare(r.profile.order[a], r.profile.order[b]) })
+	return tags, nil
+}
+
+// ManagedCandidatesFor checks the effective TCP route for this AUTO target with
+// the running Xray router; conditional direct and block rules remain in force.
+func (r *Runtime) ManagedCandidatesFor(balancer, rawURL string) ([]string, error) {
+	tags, err := r.ManagedCandidates(balancer)
+	if err != nil {
+		return nil, err
+	}
+	target, err := url.Parse(rawURL)
+	if err != nil || target.Scheme != "https" || target.Hostname() == "" {
+		return nil, engine.ErrUnsupported
+	}
+	port := 443
+	if target.Port() != "" {
+		port, err = strconv.Atoi(target.Port())
+		if err != nil || port < 1 || port > 65535 {
+			return nil, engine.ErrUnsupported
+		}
+	}
+	router, ok := r.instance.GetFeature(routing.RouterType()).(routing.Router)
+	if !ok {
+		return nil, engine.ErrUnsupported
+	}
+	route, err := router.PickRoute(&routingsession.Context{
+		Inbound:  &session.Inbound{Tag: r.inbound.tag},
+		Outbound: &session.Outbound{Target: xnet.TCPDestination(xnet.ParseAddress(target.Hostname()), xnet.Port(port))},
+	})
+	if err != nil || (!slices.Contains(tags, route.GetOutboundTag()) && route.GetOutboundTag() != r.profile.managedFallback) {
+		return nil, engine.ErrUnsupported
+	}
 	return tags, nil
 }
 

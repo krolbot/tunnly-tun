@@ -291,6 +291,11 @@ func (s *Session) StartAuto(balancer, raw string, status int) error {
 		return e
 	}
 	tags, e := r.ManagedCandidates(balancer)
+	if route, ok := r.(interface {
+		ManagedCandidatesFor(string, string) ([]string, error)
+	}); ok {
+		tags, e = route.ManagedCandidatesFor(balancer, raw)
+	}
 	if e != nil {
 		if errors.Is(e, engine.ErrNoCandidate) || errors.Is(e, engine.ErrUnsupported) {
 			return engine.ErrUnsupported
@@ -513,7 +518,7 @@ func (s *Session) autoLoop(ctx context.Context, a *attempt, m *autoConfig, r sel
 		cancel()
 		s.mu.Lock()
 		m.passCancel = nil
-		if s.auto == m && s.current == a && s.state.Status == running && m.version == version && ctx.Err() == nil && tag == "" && s.state.Selected != "" && (outcome == autoExhausted || outcome == autoTunNotConfirmed || (outcome == autoTimeoutWithUntried && active != "")) {
+		if s.auto == m && s.current == a && s.state.Status == running && m.version == version && ctx.Err() == nil && tag == "" && s.state.Selected != "" && (outcome == autoExhausted || outcome == autoUnmanaged || outcome == autoTunNotConfirmed || (outcome == autoTimeoutWithUntried && active != "")) {
 			// A failed or locally timed-out current may not leave its old pin in place.
 			if err := r.Override(m.balancer, ""); err != nil {
 				outcome = code(engine.ErrUnconfirmed)
@@ -602,6 +607,11 @@ type autoProbeResult struct {
 
 func (s *Session) autoPass(ctx context.Context, r selector, m *autoConfig, active, rejected string) (string, string) {
 	tags, err := r.ManagedCandidates(m.balancer)
+	if route, ok := r.(interface {
+		ManagedCandidatesFor(string, string) ([]string, error)
+	}); ok {
+		tags, err = route.ManagedCandidatesFor(m.balancer, m.url)
+	}
 	if err != nil {
 		if errors.Is(err, engine.ErrNoCandidate) || errors.Is(err, engine.ErrUnsupported) {
 			return "", autoUnmanaged
