@@ -101,8 +101,12 @@ func TestAutoWavesHostTunFailureConsidersOtherTag(t *testing.T) {
 	}}
 	s := startTestSelector(t, r)
 	waitSelected(t, s, "out-a")
+	first, err := s.SignalAuto(0, 20000)
+	if err != nil || first.SelectedOutbound != "out-a" {
+		t.Fatalf("initial selection: %+v %v", first, err)
+	}
 	badB.Store(false)
-	result, err := s.SignalAutoTunFailed(0, 20000)
+	result, err := s.SignalAutoTunFailed(first.NetworkEpoch, first.EngineGeneration, first.SelectionGeneration, 20000)
 	if err != nil || result.Outcome != autoSelected || result.SelectedOutbound != "out-b" {
 		t.Fatalf("host rejected address-healthy A: %+v %v", result, err)
 	}

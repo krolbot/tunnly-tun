@@ -226,10 +226,13 @@ public final class TunnelSession {
     }
 
     /// One bounded retry after an address-level 204 did not restore the system TUN.
-    public func signalAutoTunFailed(epoch: Int64, remainingMs: Int) throws -> TunnelAutoResult {
+    public func signalAutoTunFailed(selection: TunnelAutoResult, remainingMs: Int) throws -> TunnelAutoResult {
         guard let value else { throw TunnelCoreError.stopped }
         return try nativeCall {
-            let result = try value.signalAutoTunFailed(epoch, remainingMs: remainingMs)
+            let result = try value.signalAutoTunFailed(
+                selection.networkEpoch, engineGeneration: selection.engineGeneration,
+                selectionGeneration: selection.selectionGeneration, remainingMs: remainingMs
+            )
             return TunnelAutoResult(
                 outcome: result.outcome, selectedOutbound: result.selectedOutbound.isEmpty ? nil : result.selectedOutbound,
                 networkEpoch: result.networkEpoch, engineGeneration: result.engineGeneration,

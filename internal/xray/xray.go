@@ -166,16 +166,7 @@ func Prepare(raw, assets string) (*Profile, error) {
 			Selector    []string
 			FallbackTag string
 		}
-		Rules []struct {
-			Type        string
-			Network     string
-			OutboundTag string
-			Domain      json.RawMessage
-			IP          json.RawMessage
-			Port        json.RawMessage
-			BalancerTag string
-			InboundTag  []string
-		}
+		Rules  []json.RawMessage
 		Script json.RawMessage
 	}
 	if v := document["routing"]; len(v) > 0 && json.Unmarshal(v, &routingConfig) != nil {
@@ -184,17 +175,34 @@ func Prepare(raw, assets string) (*Profile, error) {
 	balancers := make(map[string][]string)
 	fallbacks := make(map[string]string)
 	managed := ""
-	// An unconditional first TCP rule owns the effective TUN path; later
-	// rules cannot supersede it. A script or unknown rule is not proof.
+	// Only the first applicable TCP rule can prove ownership of the TUN route.
+	// Unknown predicates may match, but cannot prove an unconditional balancer.
 	if len(routingConfig.Script) == 0 || string(routingConfig.Script) == "null" {
-		for _, rule := range routingConfig.Rules {
+		for _, raw := range routingConfig.Rules {
+			var rule struct {
+				Type, BalancerTag string
+				InboundTag        []string
+				Network           *conf.NetworkList
+			}
+			var fields map[string]json.RawMessage
+			if json.Unmarshal(raw, &rule) != nil || json.Unmarshal(raw, &fields) != nil {
+				break
+			}
 			if len(rule.InboundTag) > 0 && !slices.Contains(rule.InboundTag, meta.tag) {
 				continue
 			}
-			if rule.Network != "" && rule.Network != "tcp" {
+			if !slices.Contains(rule.Network.Build(), xnet.Network_TCP) {
 				continue
 			}
-			if rule.Type == "field" && len(rule.Domain) == 0 && len(rule.IP) == 0 && len(rule.Port) == 0 && rule.OutboundTag == "" {
+			unconditional := rule.Type == "field" && rule.BalancerTag != ""
+			for key := range fields {
+				switch strings.ToLower(key) {
+				case "type", "inboundtag", "network", "balancertag", "ruletag":
+				default:
+					unconditional = false
+				}
+			}
+			if unconditional {
 				managed = rule.BalancerTag
 			}
 			break
@@ -210,8 +218,12 @@ func Prepare(raw, assets string) (*Profile, error) {
 		protocols[outbound.Tag] = outbound.Protocol
 		order[outbound.Tag] = i
 	}
-	for _, rule := range routingConfig.Rules {
-		if rule.BalancerTag == "" || (len(rule.InboundTag) > 0 && !slices.Contains(rule.InboundTag, meta.tag)) {
+	for _, raw := range routingConfig.Rules {
+		var rule struct {
+			BalancerTag string
+			InboundTag  []string
+		}
+		if json.Unmarshal(raw, &rule) != nil || rule.BalancerTag == "" || (len(rule.InboundTag) > 0 && !slices.Contains(rule.InboundTag, meta.tag)) {
 			continue
 		}
 		for _, b := range routingConfig.Balancers {

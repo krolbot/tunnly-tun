@@ -18,7 +18,7 @@ func TestCancelledWaiterDoesNotStartNativeProbe(t *testing.T) {
 	var calls atomic.Int32
 	r := &selectorRuntime{probe: func(context.Context, string) error { calls.Add(1); return nil }}
 	cancel()
-	_, err, done := s.probeShared(base, a, r, "balance", "A", "https://probe.test/", 204)
+	_, err, done, _ := s.probeShared(base, a, r, "balance", "A", "https://probe.test/", 204)
 	if !errors.Is(err, context.Canceled) || calls.Load() != 0 {
 		t.Fatalf("cancelled request: %v calls=%d", err, calls.Load())
 	}
@@ -50,13 +50,13 @@ func TestSharedProbeWaitersAndIdentity(t *testing.T) {
 	first, cancelFirst := context.WithCancel(base)
 	finished := make(chan error, 1)
 	go func() {
-		_, err, _ := s.probeShared(first, a, r, "balance", "A", "https://probe.test/", 204)
+		_, err, _, _ := s.probeShared(first, a, r, "balance", "A", "https://probe.test/", 204)
 		finished <- err
 	}()
 	<-entered
 	second := make(chan error, 1)
 	go func() {
-		_, err, _ := s.probeShared(base, a, r, "balance", "A", "https://probe.test/", 204)
+		_, err, _, _ := s.probeShared(base, a, r, "balance", "A", "https://probe.test/", 204)
 		second <- err
 	}()
 	// Observe both attached waiters before cancelling either; no sleep-based ordering.
@@ -88,7 +88,7 @@ func TestSharedProbeWaitersAndIdentity(t *testing.T) {
 		t.Fatalf("remaining waiter lost request: %v", err)
 	}
 	// Different expected status must not borrow the previous 204.
-	_, err, _ := s.probeShared(base, a, r, "balance", "A", "https://probe.test/", 200)
+	_, err, _, _ := s.probeShared(base, a, r, "balance", "A", "https://probe.test/", 200)
 	if err != nil || calls.Load() != 2 {
 		t.Fatalf("status identity: %v calls=%d", err, calls.Load())
 	}
@@ -108,7 +108,7 @@ func TestSharedProbeNetworkEpochFencesLateResult(t *testing.T) {
 	}}
 	result := make(chan error, 1)
 	go func() {
-		_, err, _ := s.probeShared(base, a, r, "balance", "A", "https://probe.test/", 204)
+		_, err, _, _ := s.probeShared(base, a, r, "balance", "A", "https://probe.test/", 204)
 		result <- err
 	}()
 	<-entered
@@ -147,12 +147,12 @@ func TestSharedProbeDifferentKeysDoNotMerge(t *testing.T) {
 		}}
 		results := make(chan error, 2)
 		go func() {
-			_, err, _ := s.probeShared(base, a, r, "balance", "A", "https://probe.test/", 204)
+			_, err, _, _ := s.probeShared(base, a, r, "balance", "A", "https://probe.test/", 204)
 			results <- err
 		}()
 		<-entered
 		go func() {
-			_, err, _ := s.probeShared(base, a, r, other.balancer, other.tag, other.url, other.status)
+			_, err, _, _ := s.probeShared(base, a, r, other.balancer, other.tag, other.url, other.status)
 			results <- err
 		}()
 		select {

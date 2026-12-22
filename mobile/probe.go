@@ -44,13 +44,13 @@ type sharedProbe struct {
 
 // The native request belongs to the attempt, not to whichever waiter arrived first.
 // Each waiter can leave independently; the last departure cancels the request.
-func (s *Session) probeShared(ctx context.Context, a *attempt, r selector, balancer, tag, raw string, status int) (time.Duration, error, <-chan struct{}) {
+func (s *Session) probeShared(ctx context.Context, a *attempt, r selector, balancer, tag, raw string, status int) (time.Duration, error, <-chan struct{}, bool) {
 	s.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		s.mu.Unlock()
 		done := make(chan struct{})
 		close(done)
-		return 0, err, done
+		return 0, err, done, false
 	}
 	key := probeKey{a, s.epoch, balancer, tag, raw, status}
 	if s.probes == nil {
@@ -80,6 +80,8 @@ func (s *Session) probeShared(ctx context.Context, a *attempt, r selector, balan
 	}
 	s.mu.Lock()
 	p.waiters--
+	// Another waiter may keep the native request alive after this timeout.
+	retained := p.waiters > 0 && ctx.Err() != nil
 	if p.waiters == 0 {
 		if s.probes[key] == p {
 			delete(s.probes, key)
@@ -97,7 +99,7 @@ func (s *Session) probeShared(ctx context.Context, a *attempt, r selector, balan
 		latency, err = p.latency, p.err
 	}
 	s.mu.Unlock()
-	return latency, err, p.done
+	return latency, err, p.done, retained
 }
 
 func (p *Probe) Cancel() { p.cancel() }
@@ -139,7 +141,7 @@ func (s *Session) NewProbe(tag, raw string, status, timeoutMs int) (*Probe, erro
 			}
 		}
 		s.mu.Unlock()
-		d, err, nativeDone := s.probeShared(ctx, a, r, balancer, tag, raw, status)
+		d, err, nativeDone, _ := s.probeShared(ctx, a, r, balancer, tag, raw, status)
 		s.mu.Lock()
 		defer func() {
 			s.mu.Unlock()
@@ -295,16 +297,16 @@ func (s *Session) StartAuto(balancer, raw string, status int) error {
 // deadline. The host retains 12s for two HEADs and 2s for a safe reserve start.
 // This call blocks off the UI thread for at most min(6s, remainingMs-14s).
 func (s *Session) SignalAuto(epoch int64, remainingMs int) (*AutoResult, error) {
-	return s.signalAuto(epoch, remainingMs, false)
+	return s.signalAuto(epoch, 0, 0, remainingMs, false)
 }
 
 // SignalAutoTunFailed is the one bounded retry after an address-level 204
 // failed the host's fresh TUN check. It does not penalize that outbound.
-func (s *Session) SignalAutoTunFailed(epoch int64, remainingMs int) (*AutoResult, error) {
-	return s.signalAuto(epoch, remainingMs, true)
+func (s *Session) SignalAutoTunFailed(epoch, engineGeneration, selectionGeneration int64, remainingMs int) (*AutoResult, error) {
+	return s.signalAuto(epoch, engineGeneration, selectionGeneration, remainingMs, true)
 }
 
-func (s *Session) signalAuto(epoch int64, remainingMs int, tunFailed bool) (*AutoResult, error) {
+func (s *Session) signalAuto(epoch, engineGeneration, selectionGeneration int64, remainingMs int, tunFailed bool) (*AutoResult, error) {
 	if remainingMs <= 0 || remainingMs > 120000 || epoch < 0 {
 		return nil, engine.ErrConfig
 	}
@@ -321,6 +323,12 @@ func (s *Session) signalAuto(epoch int64, remainingMs int, tunFailed bool) (*Aut
 	a := s.current
 	result := AutoResult{NetworkEpoch: epoch, EngineGeneration: s.state.Engine, PinReleased: s.state.Selected == ""}
 	m := s.auto
+	// The failed TUN check must belong to this selection, not just its network.
+	// A later pass may select B (or even A again) in the same epoch.
+	if tunFailed && (m == nil || s.state.Engine != engineGeneration || m.version != selectionGeneration || selectionGeneration <= 0 || s.state.Selected == "") {
+		s.mu.Unlock()
+		return &AutoResult{Outcome: autoCancelled}, nil
+	}
 	if m == nil {
 		result.Outcome = autoUnmanaged
 		result.PinReleased = len(a.overrides) == 0
@@ -599,10 +607,11 @@ func (s *Session) autoPass(ctx context.Context, r selector, m *autoConfig, activ
 		var err error
 		if m.attempt != nil {
 			var nativeDone <-chan struct{}
-			latency, err, nativeDone = s.probeShared(check, m.attempt, r, m.balancer, tag, m.url, m.status)
-			if check.Err() != nil {
+			var retained bool
+			latency, err, nativeDone, retained = s.probeShared(check, m.attempt, r, m.balancer, tag, m.url, m.status)
+			if check.Err() != nil && !retained {
 				<-nativeDone
-			} // No next AUTO wave while a native slot is occupied.
+			} // Do not reuse an AUTO slot until its native request returns.
 		} else {
 			latency, err = r.Probe(check, tag, m.url, m.status)
 		}
