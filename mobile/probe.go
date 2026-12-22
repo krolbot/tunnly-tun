@@ -234,6 +234,8 @@ type autoConfig struct {
 	balancer, url string
 	attempt       *attempt
 	status        int
+	routeChanged  <-chan struct{}
+	routeStop     func()
 	cancel        context.CancelFunc
 	wake          chan struct{}
 	passCancel    context.CancelFunc // guarded by Session.mu
@@ -291,11 +293,6 @@ func (s *Session) StartAuto(balancer, raw string, status int) error {
 		return e
 	}
 	tags, e := r.ManagedCandidates(balancer)
-	if route, ok := r.(interface {
-		ManagedCandidatesFor(string, string) ([]string, error)
-	}); ok {
-		tags, e = route.ManagedCandidatesFor(balancer, raw)
-	}
 	if e != nil {
 		if errors.Is(e, engine.ErrNoCandidate) || errors.Is(e, engine.ErrUnsupported) {
 			return engine.ErrUnsupported
@@ -308,7 +305,31 @@ func (s *Session) StartAuto(balancer, raw string, status int) error {
 	if s.auto != nil || s.autoNative > 0 || len(a.overrides) > 0 {
 		return engine.ErrBusy
 	}
-	s.auto = &autoConfig{balancer: balancer, url: raw, status: status, wake: make(chan struct{}, 1), history: make(map[string][]bool), historyEpoch: s.epoch}
+	m := &autoConfig{balancer: balancer, url: raw, status: status, wake: make(chan struct{}, 1), history: make(map[string][]bool), historyEpoch: s.epoch}
+	if route, ok := r.(interface {
+		ManagedCandidatesFor(string, string) ([]string, error)
+	}); ok {
+		routeTags, routeErr := route.ManagedCandidatesFor(balancer, raw)
+		e = routeErr
+		if e == nil && len(routeTags) < 2 {
+			return engine.ErrUnsupported
+		}
+		if errors.Is(e, engine.ErrUnsupported) {
+			if observer, ok := r.(interface {
+				ObserveAutoRoute(string, string) (<-chan struct{}, func(), error)
+			}); ok {
+				// Wait inside the existing loop for the missing real TUN context.
+				m.routeChanged, m.routeStop, e = observer.ObserveAutoRoute(balancer, raw)
+			}
+		}
+		if e != nil {
+			if errors.Is(e, engine.ErrNoCandidate) || errors.Is(e, engine.ErrUnsupported) {
+				return engine.ErrUnsupported
+			}
+			return publicError(e)
+		}
+	}
+	s.auto = m
 	s.launchAutoLocked(a)
 	return nil
 }
@@ -438,6 +459,10 @@ func (s *Session) stopAutoLocked() error {
 	if m.cancel != nil {
 		m.cancel()
 	}
+	if m.routeStop != nil {
+		m.routeStop()
+		m.routeStop = nil
+	}
 	if m.pending != nil {
 		s.finishAutoLocked(m, m.pending, autoCancelled, "")
 	}
@@ -467,6 +492,17 @@ func (s *Session) launchAutoLocked(a *attempt) {
 	if m == nil || !ok {
 		return
 	}
+	if m.attempt != nil && m.attempt != a && m.routeChanged != nil {
+		if m.routeStop != nil {
+			m.routeStop()
+		}
+		m.routeChanged, m.routeStop = nil, nil
+		if observer, ok := r.(interface {
+			ObserveAutoRoute(string, string) (<-chan struct{}, func(), error)
+		}); ok {
+			m.routeChanged, m.routeStop, _ = observer.ObserveAutoRoute(m.balancer, m.url)
+		}
+	}
 	m.attempt = a
 	if m.historyEpoch != s.epoch {
 		m.history = make(map[string][]bool)
@@ -486,6 +522,32 @@ func (s *Session) autoLoop(ctx context.Context, a *attempt, m *autoConfig, r sel
 	var active string
 	for ctx.Err() == nil {
 		s.mu.Lock()
+		if m.routeChanged != nil {
+			proof, ok := r.(interface{ AutoRouteAllowed() bool })
+			if !ok || !proof.AutoRouteAllowed() {
+				if s.state.Selected != "" {
+					if err := r.Override(m.balancer, ""); err != nil {
+						s.closing = true
+						s.invalidateLocked(stopping)
+						s.mu.Unlock()
+						return
+					}
+					s.state.Selected, active = "", ""
+				}
+				s.state.AutoStatus = autoUnmanaged
+				if m.pending != nil {
+					s.finishAutoLocked(m, m.pending, autoUnmanaged, "")
+				}
+				s.notifyLocked()
+				s.mu.Unlock()
+				select {
+				case <-ctx.Done():
+				case <-m.routeChanged:
+				case <-m.wake:
+				}
+				continue
+			}
+		}
 		req := m.pending
 		if req != nil && req.ctx.Err() != nil {
 			outcome := autoTimeoutWithUntried
@@ -518,6 +580,9 @@ func (s *Session) autoLoop(ctx context.Context, a *attempt, m *autoConfig, r sel
 		cancel()
 		s.mu.Lock()
 		m.passCancel = nil
+		if m.routeChanged != nil && !r.(interface{ AutoRouteAllowed() bool }).AutoRouteAllowed() {
+			tag, outcome = "", autoUnmanaged
+		}
 		if s.auto == m && s.current == a && s.state.Status == running && m.version == version && ctx.Err() == nil && tag == "" && s.state.Selected != "" && (outcome == autoExhausted || outcome == autoUnmanaged || outcome == autoTunNotConfirmed || (outcome == autoTimeoutWithUntried && active != "")) {
 			// A failed or locally timed-out current may not leave its old pin in place.
 			if err := r.Override(m.balancer, ""); err != nil {
@@ -580,6 +645,7 @@ func (s *Session) autoLoop(ctx context.Context, a *attempt, m *autoConfig, r sel
 		select {
 		case <-ctx.Done():
 		case <-m.wake:
+		case <-m.routeChanged:
 		case <-timer.C:
 		}
 		timer.Stop()
@@ -609,8 +675,11 @@ func (s *Session) autoPass(ctx context.Context, r selector, m *autoConfig, activ
 	tags, err := r.ManagedCandidates(m.balancer)
 	if route, ok := r.(interface {
 		ManagedCandidatesFor(string, string) ([]string, error)
-	}); ok {
+	}); ok && m.routeChanged == nil {
 		tags, err = route.ManagedCandidatesFor(m.balancer, m.url)
+	}
+	if m.routeChanged != nil && !r.(interface{ AutoRouteAllowed() bool }).AutoRouteAllowed() {
+		return "", autoUnmanaged
 	}
 	if err != nil {
 		if errors.Is(err, engine.ErrNoCandidate) || errors.Is(err, engine.ErrUnsupported) {

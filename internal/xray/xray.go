@@ -54,6 +54,7 @@ type Profile struct {
 	fallbacks       map[string]string
 	managed         string
 	managedFallback string
+	uncertainIP     bool
 	protocols       map[string]string
 	order           map[string]int
 }
@@ -177,6 +178,7 @@ func Prepare(raw, assets string) (*Profile, error) {
 	balancers := make(map[string][]string)
 	fallbacks := make(map[string]string)
 	managed := ""
+	uncertainIP := false
 	// A conditional rule may precede the normal tail. The native router gates
 	// each AUTO target below, so we never skip a matching direct exception.
 	if len(routingConfig.Script) == 0 || string(routingConfig.Script) == "null" {
@@ -198,6 +200,15 @@ func Prepare(raw, assets string) (*Profile, error) {
 			if !slices.Contains(rule.Network.Build(), xnet.Network_TCP) {
 				continue
 			}
+			// With routeOnly the original IP can still win an earlier IP rule
+			// after sniffing supplies a domain used only for routing.
+			if meta.sniffing.Enabled && meta.sniffing.RouteOnly {
+				for key := range fields {
+					if strings.EqualFold(key, "ip") {
+						uncertainIP = true
+					}
+				}
+			}
 			// The probe has no TUN source/user/local metadata. Such an earlier
 			// rule can win for a real flow even when PickRoute misses it here.
 			for key := range fields {
@@ -205,6 +216,12 @@ func Prepare(raw, assets string) (*Profile, error) {
 				case "sourceip", "source", "sourceport", "localip", "localport", "user", "attrs", "vlessroute", "process", "localos":
 					managed = ""
 					break rules
+				case "protocol":
+					var protocols []string
+					if json.Unmarshal(fields[key], &protocols) != nil || len(protocols) != 1 || !strings.EqualFold(protocols[0], "bittorrent") {
+						managed = ""
+						break rules
+					}
 				}
 			}
 			unconditional := rule.Type == "field"
@@ -276,6 +293,28 @@ func Prepare(raw, assets string) (*Profile, error) {
 		}
 	}
 	if managed != "" {
+		for _, group := range routingConfig.Balancers {
+			if group.Tag == managed {
+				continue
+			}
+			if managedFallback != "" && group.FallbackTag == managedFallback {
+				managed = ""
+				break
+			}
+			for _, prefix := range group.Selector {
+				if slices.ContainsFunc(balancers[managed], func(normal string) bool {
+					return strings.HasPrefix(prefix, normal) || strings.HasPrefix(normal, prefix)
+				}) {
+					managed = ""
+					break
+				}
+			}
+			if managed == "" {
+				break
+			}
+		}
+	}
+	if managed != "" {
 		for _, raw := range routingConfig.Rules {
 			var rule struct {
 				OutboundTag string
@@ -297,7 +336,7 @@ func Prepare(raw, assets string) (*Profile, error) {
 			}
 		}
 	}
-	return &Profile{raw: encoded, assets: assets, inbound: meta, balancers: balancers, fallbacks: fallbacks, managed: managed, managedFallback: managedFallback, protocols: protocols, order: order}, nil
+	return &Profile{raw: encoded, assets: assets, inbound: meta, balancers: balancers, fallbacks: fallbacks, managed: managed, managedFallback: managedFallback, uncertainIP: uncertainIP, protocols: protocols, order: order}, nil
 }
 
 // A fallback is manageable only when its first TCP redispatch unconditionally
@@ -795,6 +834,8 @@ type Runtime struct {
 	trace           atomic.Pointer[flowtrace.Capture]
 	traceIDs        atomic.Uint64
 	tracedOutbounds sync.Map // *session.Outbound -> *flowtrace.Handle
+	routeMu         sync.Mutex
+	autoRoute       *autoRouteObservation
 
 	workers   sync.WaitGroup
 	handlerMu sync.Mutex
@@ -1014,6 +1055,9 @@ func (r *Runtime) restoreAssets() {
 func (r *Runtime) Close() error {
 	r.once.Do(func() {
 		r.closed.Store(true)
+		r.routeMu.Lock()
+		r.autoRoute = nil
+		r.routeMu.Unlock()
 		if trace := r.trace.Swap(nil); trace != nil {
 			trace.Close()
 		}
@@ -1099,6 +1143,11 @@ func (r *Runtime) ManagedCandidatesFor(balancer, rawURL string) ([]string, error
 	if err != nil || target.Scheme != "https" || target.Hostname() == "" {
 		return nil, engine.ErrUnsupported
 	}
+	if r.profile.uncertainIP {
+		if _, err := netip.ParseAddr(target.Hostname()); err != nil {
+			return nil, engine.ErrUnsupported
+		}
+	}
 	port := 443
 	if target.Port() != "" {
 		port, err = strconv.Atoi(target.Port())
@@ -1122,8 +1171,13 @@ func (r *Runtime) ManagedCandidatesFor(balancer, rawURL string) ([]string, error
 
 // Override pins a balancer to a verified outbound. An empty tag restores its profile strategy.
 func (r *Runtime) Override(balancer, tag string) error {
+	r.routeMu.Lock()
+	defer r.routeMu.Unlock()
 	if r.closed.Load() {
 		return engine.ErrStopped
+	}
+	if tag != "" && r.autoRoute != nil && r.autoRoute.balancer == balancer && !r.autoRoute.allowed {
+		return engine.ErrUnsupported
 	}
 	candidates, err := r.Candidates(balancer)
 	if err != nil {

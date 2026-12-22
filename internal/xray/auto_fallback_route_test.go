@@ -199,6 +199,7 @@ func TestAutoFallbackNativeXrayPath(t *testing.T) {
 	bPort, bPeer := peer(&bCount, &bAccepted)
 	cdnPort, cdnPeer := peer(&cdnCount, &cdnAccepted)
 	raw := fallbackRouteProfile(`"balancerTag":"reserve"`, `{"tag":"reserve","selector":["cdn"],"strategy":{"type":"leastLoad","settings":{"expected":1}},"fallbackTag":"direct"}`)
+	raw = strings.Replace(raw, `"tag":"tun","settings":{"gateway":["10.0.0.1"]}`, `"tag":"tun","settings":{"gateway":["10.0.0.1"]},"sniffing":{"enabled":true,"routeOnly":true,"destOverride":["http","tls","quic"]}`, 1)
 	raw = strings.Replace(raw, `{"type":"field","inboundTag":["tun"],"network":"tcp,udp","balancerTag":"normal"}`, `{"type":"field","ip":["127.0.0.0/8","192.0.2.0/24","198.18.0.0/15","203.0.113.0/24"],"outboundTag":"direct"},{"type":"field","protocol":["bittorrent"],"outboundTag":"blocked"},{"type":"field","network":"tcp,udp","balancerTag":"normal"}`, 1)
 	raw = strings.Replace(raw, `"selector":["normal-"],"fallbackTag":"redispatch"`, `"selector":["normal-"],"strategy":{"type":"leastLoad","settings":{"expected":1}},"fallbackTag":"redispatch"`, 1)
 	direct, err := net.Listen("tcp", "127.0.0.1:0")
@@ -264,8 +265,11 @@ func TestAutoFallbackNativeXrayPath(t *testing.T) {
 	if _, err := runtime.ManagedCandidatesFor("Tunnly_Normal_Balancer", "https://direct.invalid/route"); err == nil {
 		t.Fatal("geosite direct target escaped the direct rule")
 	}
-	if _, err := runtime.ManagedCandidatesFor("Tunnly_Normal_Balancer", "https://normal.invalid/route"); err != nil {
-		t.Fatalf("normal geosite target rejected: %v", err)
+	if _, err := runtime.ManagedCandidatesFor("Tunnly_Normal_Balancer", "https://normal.invalid/route"); !errors.Is(err, engine.ErrUnsupported) {
+		t.Fatalf("domain target should be unmanageable without original IP: %v", err)
+	}
+	if _, err := runtime.ManagedCandidatesFor("Tunnly_Normal_Balancer", "https://cp.cloudflare.com/generate_204"); !errors.Is(err, engine.ErrUnsupported) {
+		t.Fatalf("actual host target should be unmanageable without original IP: %v", err)
 	}
 	// The logical target is public and the proxy peers remain on loopback.
 	target, err := xnet.ParseDestination("tcp:198.20.0.1:8080")
@@ -347,18 +351,25 @@ func TestAutoFallbackNativeXrayPath(t *testing.T) {
 	}
 }
 
-// A router result is not proof of Normal ownership if the probe's routing
-// context omits a real TUN source or an earlier rule names the same fallback.
+// A router result is not proof of Normal ownership when the probe lacks
+// source, sniffed protocol or the original target IP, or an earlier rule
+// names the same fallback.
 func TestAutoFallbackNativeRouteBypass(t *testing.T) {
 	for _, tc := range []struct {
 		name, rule, target, actual string
 		source                     xnet.Destination
+		routeTarget                xnet.Destination
+		content                    *session.Content
+		urlHost                    string
 	}{
-		{"source direct", `{"type":"field","sourceIP":["10.0.0.0/8"],"outboundTag":"direct"}`, "198.20.0.1", "direct", xnet.TCPDestination(xnet.ParseAddress("10.0.0.2"), 50000)},
-		{"early loopback", `{"type":"field","domain":["full:special.invalid"],"outboundTag":"fallback-to-cdn"}`, "special.invalid", "fallback-to-cdn", xnet.Destination{}},
+		{name: "source direct", rule: `{"type":"field","sourceIP":["10.0.0.0/8"],"outboundTag":"direct"}`, target: "198.20.0.1", actual: "direct", source: xnet.TCPDestination(xnet.ParseAddress("10.0.0.2"), 50000)},
+		{name: "early loopback", rule: `{"type":"field","domain":["full:special.invalid"],"outboundTag":"fallback-to-cdn"}`, target: "special.invalid", actual: "fallback-to-cdn"},
+		{name: "sniffed TLS direct", rule: `{"type":"field","protocol":["tls"],"outboundTag":"direct"}`, target: "198.20.0.1", actual: "direct", content: &session.Content{Protocol: "tls"}},
+		{name: "sniffed domain with private original IP", rule: `{"type":"field","domain":["full:unrelated.invalid"],"outboundTag":"block"}`, target: "127.0.0.1", urlHost: "public.invalid", actual: "direct", routeTarget: xnet.TCPDestination(xnet.ParseAddress("public.invalid"), 8080)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := fallbackRouteProfile(`"balancerTag":"reserve"`, `{"tag":"reserve","selector":["cdn"],"strategy":{"type":"leastLoad","settings":{"expected":1}},"fallbackTag":"direct"}`)
+			raw = strings.Replace(raw, `"tag":"tun","settings":{"gateway":["10.0.0.1"]}`, `"tag":"tun","settings":{"gateway":["10.0.0.1"]},"sniffing":{"enabled":true,"routeOnly":true,"destOverride":["tls"]}`, 1)
 			raw = strings.Replace(raw, `"routing":`, `"burstObservatory":{"subjectSelector":["normal-","cdn"],"pingConfig":{"destination":"http://198.20.0.1:8080/health","timeout":"1s","interval":"10s","sampling":1}},"routing":`, 1)
 			raw, assets := historicalLocalRoute(t, raw)
 			raw = strings.Replace(raw, `{"type":"field","network":"tcp,udp","balancerTag":"Tunnly_Normal_Balancer"}`, tc.rule+`,{"type":"field","network":"tcp,udp","balancerTag":"Tunnly_Normal_Balancer"}`, 1)
@@ -373,11 +384,15 @@ func TestAutoFallbackNativeRouteBypass(t *testing.T) {
 			defer runtime.Close()
 			address := xnet.TCPDestination(xnet.ParseAddress(tc.target), 8080)
 			router := runtime.instance.GetFeature(routing.RouterType()).(routing.Router)
-			route, err := router.PickRoute(&routingsession.Context{Inbound: &session.Inbound{Tag: "tun", Source: tc.source}, Outbound: &session.Outbound{Target: address}})
+			route, err := router.PickRoute(&routingsession.Context{Inbound: &session.Inbound{Tag: "tun", Source: tc.source}, Outbound: &session.Outbound{Target: address, RouteTarget: tc.routeTarget}, Content: tc.content})
 			if err != nil || route.GetOutboundTag() != tc.actual {
 				t.Fatalf("native route=%v err=%v want %s", route, err, tc.actual)
 			}
-			if _, err := runtime.ManagedCandidatesFor("Tunnly_Normal_Balancer", "https://"+tc.target+":8080/route"); !errors.Is(err, engine.ErrUnsupported) {
+			host := tc.target
+			if tc.urlHost != "" {
+				host = tc.urlHost
+			}
+			if _, err := runtime.ManagedCandidatesFor("Tunnly_Normal_Balancer", "https://"+host+":8080/route"); !errors.Is(err, engine.ErrUnsupported) {
 				t.Fatalf("AUTO must not pin bypassed route: %v", err)
 			}
 		})
