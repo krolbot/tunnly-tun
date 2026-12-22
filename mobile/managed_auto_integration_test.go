@@ -165,7 +165,7 @@ func TestAutoSelectionSwitchesManagedXHTTPToGRPCWithoutRestart(t *testing.T) {
 		}
 	}
 	started := time.Now()
-	result, err := session.SignalAuto(before.Epoch, 20000)
+	result, err := session.SignalAuto(before.Epoch, 6000)
 	if err != nil || result.Outcome != autoSelected || result.SelectedOutbound != "out-b-grpc" || time.Since(started) >= 6*time.Second {
 		t.Fatalf("overlapping host failure: result=%+v err=%v elapsed=%s", result, err, time.Since(started))
 	}
@@ -184,7 +184,7 @@ func TestAutoSelectionSwitchesManagedXHTTPToGRPCWithoutRestart(t *testing.T) {
 	grpcStatus.Store(http.StatusServiceUnavailable)
 	xhttpStatus.Store(http.StatusNoContent)
 	started = time.Now()
-	result, err = session.SignalAuto(after.Epoch, 15500)
+	result, err = session.SignalAuto(after.Epoch, 6000)
 	if err != nil || result.Outcome != autoSelected || result.SelectedOutbound != "out-a-xhttp" || time.Since(started) >= 1500*time.Millisecond {
 		t.Fatalf("sleeping host failure: result=%+v err=%v elapsed=%s", result, err, time.Since(started))
 	}

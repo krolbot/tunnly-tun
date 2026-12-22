@@ -46,7 +46,7 @@ func TestSignalAutoDoesNotOverlapUninterruptiblePass(t *testing.T) {
 		t.Fatal("scheduled pass never entered A")
 	}
 	started := time.Now()
-	result, err := s.SignalAuto(0, 14120)
+	result, err := s.SignalAuto(0, 120)
 	if err != nil || result.Outcome != autoInterruptedNotRecheck || time.Since(started) > 400*time.Millisecond || bCalls.Load() {
 		t.Fatalf("uninterruptible pass: result=%+v err=%v elapsed=%s B=%v", result, err, time.Since(started), bCalls.Load())
 	}
@@ -77,11 +77,13 @@ func TestSignalAutoDeadlineCancelAndBusy(t *testing.T) {
 	s := startTestSelector(t, r)
 	waitSelected(t, s, "out-a")
 	failB.Store(true)
-	if result, err := s.SignalAuto(0, 14000); err != nil || result.Outcome != autoTimeoutWithUntried {
-		t.Fatalf("no SDK budget: %+v %v", result, err)
+	for _, window := range []int{0, -1, 120001, int(^uint(0) >> 1)} {
+		if result, err := s.SignalAuto(0, window); !errors.Is(err, engine.ErrConfig) || result != nil {
+			t.Fatalf("invalid window %d must not start a pass: %+v %v", window, result, err)
+		}
 	}
 	results := make(chan *AutoResult, 1)
-	go func() { result, _ := s.SignalAuto(0, 15000); results <- result }()
+	go func() { result, _ := s.SignalAuto(0, 120); results <- result }()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
@@ -93,7 +95,7 @@ func TestSignalAutoDeadlineCancelAndBusy(t *testing.T) {
 	if result := <-results; result.Outcome != autoTimeoutWithUntried || result.SelectedOutbound != "" {
 		t.Fatalf("deadline became exhaustion: %+v", result)
 	}
-	go func() { result, _ := s.SignalAuto(0, 20000); results <- result }()
+	go func() { result, _ := s.SignalAuto(0, 1000); results <- result }()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
@@ -104,6 +106,31 @@ func TestSignalAutoDeadlineCancelAndBusy(t *testing.T) {
 	}
 	if result := <-results; result.Outcome != autoCancelled {
 		t.Fatalf("network cancellation: %+v", result)
+	}
+}
+
+func TestSignalAutoTinyWindowDoesNotSelectLate(t *testing.T) {
+	var failing atomic.Bool
+	r := &selectorRuntime{probe: func(ctx context.Context, tag string) error {
+		if !failing.Load() {
+			return nil
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	s := startTestSelector(t, r)
+	waitSelected(t, s, "out-a")
+	failing.Store(true)
+	started := time.Now()
+	result, err := s.SignalAuto(0, 1)
+	if err != nil || result.SelectedOutbound != "" || (result.Outcome != autoTimeoutWithUntried && result.Outcome != autoInterruptedNotRecheck) || time.Since(started) > 200*time.Millisecond {
+		t.Fatalf("tiny window: %+v err=%v elapsed=%s", result, err, time.Since(started))
+	}
+	time.Sleep(10 * time.Millisecond)
+	for _, tag := range r.overrideTargets() {
+		if tag == "out-b" {
+			t.Fatal("late selection after the tiny window")
+		}
 	}
 }
 

@@ -309,9 +309,9 @@ func (s *Session) StartAuto(balancer, raw string, status int) error {
 }
 
 // SignalAuto reports a failed host TUN check to the existing StartAuto loop.
-// remainingMs is the host's monotonic remaining recovery budget, not a new
-// deadline. The host retains 12s for two HEADs and 2s for a safe reserve start.
-// This call blocks off the UI thread for at most min(6s, remainingMs-14s).
+// remainingMs is the window already allocated by the host from its monotonic
+// recovery deadline, including cancellation of an in-flight scheduled pass.
+// The host reserves time for its own TUN checks and any safe reserve start.
 func (s *Session) SignalAuto(epoch int64, remainingMs int) (*AutoResult, error) {
 	return s.signalAuto(epoch, 0, 0, remainingMs, false)
 }
@@ -323,14 +323,11 @@ func (s *Session) SignalAutoTunFailed(epoch, engineGeneration, selectionGenerati
 }
 
 func (s *Session) signalAuto(epoch, engineGeneration, selectionGeneration int64, remainingMs int, tunFailed bool) (*AutoResult, error) {
+	received := time.Now()
 	if remainingMs <= 0 || remainingMs > 120000 || epoch < 0 {
 		return nil, engine.ErrConfig
 	}
-	received := time.Now()
-	budget := time.Duration(remainingMs)*time.Millisecond - 14*time.Second
-	if budget > 6*time.Second {
-		budget = 6 * time.Second
-	}
+	deadline := received.Add(time.Duration(remainingMs) * time.Millisecond)
 	s.mu.Lock()
 	if s.closing || s.current == nil || s.state.Status != running || s.current.ctx.Err() != nil || epoch != s.epoch {
 		s.mu.Unlock()
@@ -359,7 +356,7 @@ func (s *Session) signalAuto(epoch, engineGeneration, selectionGeneration int64,
 		s.mu.Unlock()
 		return &result, nil
 	}
-	if budget <= 0 || !time.Now().Before(received.Add(budget)) {
+	if !time.Now().Before(deadline) {
 		result.Outcome = autoTimeoutWithUntried
 		s.mu.Unlock()
 		return &result, nil
@@ -369,7 +366,7 @@ func (s *Session) signalAuto(epoch, engineGeneration, selectionGeneration int64,
 	} else {
 		m.rejected = ""
 	}
-	ctx, cancel := context.WithDeadline(a.ctx, received.Add(budget))
+	ctx, cancel := context.WithDeadline(a.ctx, deadline)
 	req := &autoRequest{ctx: ctx, cancel: cancel, done: make(chan struct{}), result: result}
 	m.pending = req
 	s.autoVersion++
@@ -500,15 +497,13 @@ func (s *Session) autoLoop(ctx context.Context, a *attempt, m *autoConfig, r sel
 			req.started = true
 			req.result.SelectionGeneration = version
 		}
-		parent := ctx
+		var pass context.Context
+		var cancel context.CancelFunc
 		if req != nil {
-			parent = req.ctx
+			pass, cancel = context.WithCancel(req.ctx)
+		} else {
+			pass, cancel = context.WithTimeout(ctx, 18*time.Second)
 		}
-		window := 18 * time.Second
-		if req != nil {
-			window = 6 * time.Second
-		}
-		pass, cancel := context.WithTimeout(parent, window)
 		m.passCancel = cancel
 		rejected := m.rejected
 		m.rejected = ""

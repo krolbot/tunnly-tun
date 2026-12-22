@@ -212,7 +212,7 @@ public final class TunnelSession {
 
     public func stopAuto() throws { try nativeCall { try value?.stopAuto() } }
 
-    /// Use the same monotonic recovery deadline; call off the lifecycle queue.
+    /// Pass the SDK window already allocated from the host's monotonic deadline; call off the lifecycle queue.
     public func signalAuto(epoch: Int64, remainingMs: Int) throws -> TunnelAutoResult {
         guard let value else { throw TunnelCoreError.stopped }
         return try nativeCall {
@@ -225,7 +225,7 @@ public final class TunnelSession {
         }
     }
 
-    /// One bounded retry after an address-level 204 did not restore the system TUN.
+    /// One bounded retry after an address-level 204 did not restore the system TUN; pass a fresh allocated window.
     public func signalAutoTunFailed(selection: TunnelAutoResult, remainingMs: Int) throws -> TunnelAutoResult {
         guard let value else { throw TunnelCoreError.stopped }
         return try nativeCall {
