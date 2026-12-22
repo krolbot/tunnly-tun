@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/krolbot/tunnly-tun/internal/engine"
 	"github.com/xtls/xray-core/common/geodata"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -342,5 +344,42 @@ func TestAutoFallbackNativeXrayPath(t *testing.T) {
 	request(true) // A direct 204 is not evidence that CDN or SDK selection succeeded.
 	if directCount.Load() != 1 || cdnCount.Load() != 1 {
 		t.Fatalf("isolated direct control: direct=%d CDN=%d", directCount.Load(), cdnCount.Load())
+	}
+}
+
+// A router result is not proof of Normal ownership if the probe's routing
+// context omits a real TUN source or an earlier rule names the same fallback.
+func TestAutoFallbackNativeRouteBypass(t *testing.T) {
+	for _, tc := range []struct {
+		name, rule, target, actual string
+		source                     xnet.Destination
+	}{
+		{"source direct", `{"type":"field","sourceIP":["10.0.0.0/8"],"outboundTag":"direct"}`, "198.20.0.1", "direct", xnet.TCPDestination(xnet.ParseAddress("10.0.0.2"), 50000)},
+		{"early loopback", `{"type":"field","domain":["full:special.invalid"],"outboundTag":"fallback-to-cdn"}`, "special.invalid", "fallback-to-cdn", xnet.Destination{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := fallbackRouteProfile(`"balancerTag":"reserve"`, `{"tag":"reserve","selector":["cdn"],"strategy":{"type":"leastLoad","settings":{"expected":1}},"fallbackTag":"direct"}`)
+			raw = strings.Replace(raw, `"routing":`, `"burstObservatory":{"subjectSelector":["normal-","cdn"],"pingConfig":{"destination":"http://198.20.0.1:8080/health","timeout":"1s","interval":"10s","sampling":1}},"routing":`, 1)
+			raw, assets := historicalLocalRoute(t, raw)
+			raw = strings.Replace(raw, `{"type":"field","network":"tcp,udp","balancerTag":"Tunnly_Normal_Balancer"}`, tc.rule+`,{"type":"field","network":"tcp,udp","balancerTag":"Tunnly_Normal_Balancer"}`, 1)
+			profile, err := Prepare(raw, assets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runtime, err := profile.Start(t.Context(), newPacketTestPort(), &testUnderlay{}, 1500)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer runtime.Close()
+			address := xnet.TCPDestination(xnet.ParseAddress(tc.target), 8080)
+			router := runtime.instance.GetFeature(routing.RouterType()).(routing.Router)
+			route, err := router.PickRoute(&routingsession.Context{Inbound: &session.Inbound{Tag: "tun", Source: tc.source}, Outbound: &session.Outbound{Target: address}})
+			if err != nil || route.GetOutboundTag() != tc.actual {
+				t.Fatalf("native route=%v err=%v want %s", route, err, tc.actual)
+			}
+			if _, err := runtime.ManagedCandidatesFor("Tunnly_Normal_Balancer", "https://"+tc.target+":8080/route"); !errors.Is(err, engine.ErrUnsupported) {
+				t.Fatalf("AUTO must not pin bypassed route: %v", err)
+			}
+		})
 	}
 }

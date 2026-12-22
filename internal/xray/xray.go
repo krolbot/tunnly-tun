@@ -180,6 +180,7 @@ func Prepare(raw, assets string) (*Profile, error) {
 	// A conditional rule may precede the normal tail. The native router gates
 	// each AUTO target below, so we never skip a matching direct exception.
 	if len(routingConfig.Script) == 0 || string(routingConfig.Script) == "null" {
+	rules:
 		for _, raw := range routingConfig.Rules {
 			var rule struct {
 				Type, BalancerTag, OutboundTag string
@@ -196,6 +197,15 @@ func Prepare(raw, assets string) (*Profile, error) {
 			}
 			if !slices.Contains(rule.Network.Build(), xnet.Network_TCP) {
 				continue
+			}
+			// The probe has no TUN source/user/local metadata. Such an earlier
+			// rule can win for a real flow even when PickRoute misses it here.
+			for key := range fields {
+				switch strings.ToLower(key) {
+				case "sourceip", "source", "sourceport", "localip", "localport", "user", "attrs", "vlessroute", "process", "localos":
+					managed = ""
+					break rules
+				}
 			}
 			unconditional := rule.Type == "field"
 			for key := range fields {
@@ -257,22 +267,34 @@ func Prepare(raw, assets string) (*Profile, error) {
 	if _, ok := balancers[managed]; !ok {
 		managed = ""
 	}
-	if managed != "" {
-		for _, raw := range routingConfig.Rules {
-			var rule struct{ OutboundTag string }
-			_ = json.Unmarshal(raw, &rule)
-			if slices.ContainsFunc(balancers[managed], func(prefix string) bool { return strings.HasPrefix(rule.OutboundTag, prefix) }) {
-				managed = ""
-				break
-			}
-		}
-	}
 	managedFallback := ""
 	if fallback := fallbacks[managed]; fallback != "" {
 		if protocols[fallback] == "loopback" && safeLoopbackFallback(fallback, meta.tag, document["outbounds"], routingConfig.Rules, routingConfig.Balancers, balancers[managed]) {
 			managedFallback = fallback
 		} else {
 			managed = ""
+		}
+	}
+	if managed != "" {
+		for _, raw := range routingConfig.Rules {
+			var rule struct {
+				OutboundTag string
+				InboundTag  []string
+				Network     *conf.NetworkList
+			}
+			_ = json.Unmarshal(raw, &rule)
+			// An earlier rule may name the loopback directly. PickRoute's
+			// outbound tag alone cannot distinguish it from Normal's fallback.
+			if managedFallback != "" && rule.OutboundTag == managedFallback &&
+				(len(rule.InboundTag) == 0 || slices.Contains(rule.InboundTag, meta.tag)) &&
+				slices.Contains(rule.Network.Build(), xnet.Network_TCP) {
+				managed = ""
+				break
+			}
+			if slices.ContainsFunc(balancers[managed], func(prefix string) bool { return strings.HasPrefix(rule.OutboundTag, prefix) }) {
+				managed = ""
+				break
+			}
 		}
 	}
 	return &Profile{raw: encoded, assets: assets, inbound: meta, balancers: balancers, fallbacks: fallbacks, managed: managed, managedFallback: managedFallback, protocols: protocols, order: order}, nil
