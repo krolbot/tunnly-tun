@@ -37,7 +37,8 @@ func TestAutoLoopbackCDNRoute(t *testing.T) {
 	aStatus.Store(204)
 	bStatus.Store(503)
 	cdnStatus.Store(204)
-	aBackend, aRequests := managedAutoHTTPS(t, certificate, &aStatus, nil)
+	gate := &managedAutoGate{release: make(chan struct{})}
+	aBackend, aRequests := managedAutoHTTPS(t, certificate, &aStatus, gate)
 	bBackend, bRequests := managedAutoHTTPS(t, certificate, &bStatus, nil)
 	cdnBackend, cdnRequests := managedAutoHTTPS(t, certificate, &cdnStatus, nil)
 	cert, key := managedGatewayCertificate(t)
@@ -73,12 +74,28 @@ func TestAutoLoopbackCDNRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := waitManagedAutoSelected(t, session, "normal-a", 5*time.Second, &link.calls, aRequests)
-	aStatus.Store(503)
+	// The allocated six seconds must reach B while A's native request is still silent.
+	gate.block.Store(true)
+	released := false
+	defer func() {
+		if !released {
+			close(gate.release)
+		}
+	}()
 	bStatus.Store(204)
-	result, err := session.SignalAuto(first.Epoch, 20000)
-	if err != nil || result.Outcome != autoSelected || result.SelectedOutbound != "normal-b" {
-		t.Fatalf("A down, B up: %+v %v", result, err)
+	started := time.Now()
+	result, err := session.SignalAuto(first.Epoch, 6000)
+	if err != nil || result.Outcome != autoSelected || result.SelectedOutbound != "normal-b" || time.Since(started) >= 6*time.Second {
+		t.Fatalf("A silent, B up in 6000ms: %+v %v elapsed=%s", result, err, time.Since(started))
 	}
+	gate.block.Store(false)
+	close(gate.release)
+	released = true
+	time.Sleep(100 * time.Millisecond)
+	if got := session.State(); !strings.Contains(got, `"selectedOutbound":"normal-b"`) {
+		t.Fatalf("late A displaced B: %s", got)
+	}
+	aStatus.Store(503)
 	if aRequests.Load() == 0 || bRequests.Load() == 0 || cdnRequests.Load() != 0 {
 		t.Fatalf("wrong outgoing path A=%d B=%d CDN=%d", aRequests.Load(), bRequests.Load(), cdnRequests.Load())
 	}
