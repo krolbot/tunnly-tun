@@ -64,10 +64,12 @@ func TestAutoSelectionSwitchesManagedXHTTPToGRPCWithoutRestart(t *testing.T) {
 	}
 	caFile, certificate := managedAutoCertificate(t)
 	t.Setenv("SSL_CERT_FILE", caFile)
-	var xhttpStatus atomic.Int32
+	var xhttpStatus, grpcStatus atomic.Int32
 	xhttpStatus.Store(http.StatusNoContent)
-	xhttpBackend, xhttpRequests := managedAutoHTTPS(t, certificate, &xhttpStatus)
-	grpcBackend, grpcRequests := managedAutoHTTPS(t, certificate, nil)
+	grpcStatus.Store(http.StatusNoContent)
+	gate := &managedAutoGate{release: make(chan struct{})}
+	xhttpBackend, xhttpRequests := managedAutoHTTPS(t, certificate, &xhttpStatus, gate)
+	grpcBackend, grpcRequests := managedAutoHTTPS(t, certificate, &grpcStatus, nil)
 	gatewayCertPEM, gatewayKeyPEM := managedGatewayCertificate(t)
 	xhttpPort, _ := managedAutoPeer(t, "xhttp", `{"host":"gateway.invalid","path":"/edge","mode":"auto"}`, xhttpBackend.String(), gatewayCertPEM, gatewayKeyPEM)
 	grpcPort, _ := managedAutoPeer(t, "grpc", `{"serviceName":"/edge/pipe|batch","authority":"gateway.invalid"}`, grpcBackend.String(), gatewayCertPEM, gatewayKeyPEM)
@@ -129,6 +131,7 @@ func TestAutoSelectionSwitchesManagedXHTTPToGRPCWithoutRestart(t *testing.T) {
 	})
 	xhttpRequests.Store(0)
 	grpcRequests.Store(0)
+	grpcStatus.Store(http.StatusServiceUnavailable) // Start with A as the only 204.
 	link.calls.Store(0)
 	pipe, err := NewPacketPipe(1500)
 	if err != nil {
@@ -146,13 +149,61 @@ func TestAutoSelectionSwitchesManagedXHTTPToGRPCWithoutRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := waitManagedAutoSelected(t, session, "out-a-xhttp", 5*time.Second, &link.calls, xhttpRequests)
-	xhttpStatus.Store(http.StatusServiceUnavailable)
-	after := waitManagedAutoSelected(t, session, "out-b-grpc", 45*time.Second, &link.calls, xhttpRequests)
+	grpcStatus.Store(http.StatusNoContent)
+	// Force a scheduled pass into an unresponsive A. The host signal must
+	// cancel it and select B within its own six-second window, not 12+6.
+	gate.block.Store(true)
+	session.mu.Lock()
+	session.auto.wake <- struct{}{}
+	session.mu.Unlock()
+	deadline := time.After(5 * time.Second)
+	for xhttpRequests.Load() < 2 {
+		select {
+		case <-deadline:
+			t.Fatal("scheduled A probe did not enter the fixture")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	started := time.Now()
+	result, err := session.SignalAuto(before.Epoch, 6000)
+	if err != nil || result.Outcome != autoSelected || result.SelectedOutbound != "out-b-grpc" || time.Since(started) >= 6*time.Second {
+		t.Fatalf("overlapping host failure: result=%+v err=%v elapsed=%s", result, err, time.Since(started))
+	}
+	after := waitManagedAutoSelected(t, session, "out-b-grpc", time.Second, &link.calls, xhttpRequests)
+	oldSelection := result.SelectionGeneration
+	// The old handler can now return 204. Its cancelled generation cannot
+	// restore A or write a late selection after B has been pinned.
+	gate.block.Store(false)
+	close(gate.release)
+	time.Sleep(100 * time.Millisecond)
+	if got := session.State(); !strings.Contains(got, `"selectedOutbound":"out-b-grpc"`) {
+		t.Fatalf("late A overwrote B: %s", got)
+	}
+	// Signal while the same coordinator is sleeping after B, without
+	// waiting for its 30-second periodic timer.
+	grpcStatus.Store(http.StatusServiceUnavailable)
+	xhttpStatus.Store(http.StatusNoContent)
+	started = time.Now()
+	result, err = session.SignalAuto(after.Epoch, 6000)
+	if err != nil || result.Outcome != autoSelected || result.SelectedOutbound != "out-a-xhttp" || time.Since(started) >= 1500*time.Millisecond {
+		t.Fatalf("sleeping host failure: result=%+v err=%v elapsed=%s", result, err, time.Since(started))
+	}
+	waitManagedAutoSelected(t, session, "out-a-xhttp", time.Second, &link.calls, xhttpRequests)
+	if err := session.StopAutoForSelection(after.Epoch, after.Engine, oldSelection); !errors.Is(err, engine.ErrCancelled) {
+		t.Fatalf("late stop from B cleared A: %v", err)
+	}
 	if before.Engine != after.Engine || after.Status != running {
 		t.Fatalf("automatic switch restarted engine: before=%+v after=%+v", before, after)
 	}
 	if xhttpRequests.Load() < 3 || grpcRequests.Load() == 0 || link.calls.Load() == 0 {
 		t.Fatalf("real selected probes did not traverse both peers: xhttp=%d grpc=%d protected=%d", xhttpRequests.Load(), grpcRequests.Load(), link.calls.Load())
+	}
+	if err := session.StopAutoForSelection(after.Epoch, after.Engine, result.SelectionGeneration); err != nil {
+		t.Fatal(err)
+	}
+	var stopped sessionState
+	if err := json.Unmarshal([]byte(session.State()), &stopped); err != nil || stopped.Selected != "" {
+		t.Fatalf("pin not cleared: state=%+v err=%v", stopped, err)
 	}
 }
 
@@ -254,7 +305,12 @@ func managedGatewayCertificate(t *testing.T) ([]byte, []byte) {
 	return leaf.ToPEM()
 }
 
-func managedAutoHTTPS(t *testing.T, certificate tls.Certificate, status *atomic.Int32) (net.Addr, *atomic.Int32) {
+type managedAutoGate struct {
+	block   atomic.Bool
+	release chan struct{}
+}
+
+func managedAutoHTTPS(t *testing.T, certificate tls.Certificate, status *atomic.Int32, gate *managedAutoGate) (net.Addr, *atomic.Int32) {
 	t.Helper()
 	listener, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}})
 	if err != nil {
@@ -264,6 +320,9 @@ func managedAutoHTTPS(t *testing.T, certificate tls.Certificate, status *atomic.
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/probe" {
 			requests.Add(1)
+			if gate != nil && gate.block.Load() {
+				<-gate.release
+			}
 			code := http.StatusNoContent
 			if status != nil {
 				code = int(status.Load())

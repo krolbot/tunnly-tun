@@ -118,6 +118,15 @@ public struct TunnelState: Decodable {
     public let traffic: TunnelTraffic
 }
 
+public struct TunnelAutoResult {
+    public let outcome: String
+    public let selectedOutbound: String?
+    public let networkEpoch: Int64
+    public let engineGeneration: Int64
+    public let selectionGeneration: Int64
+    public let pinReleased: Bool
+}
+
 /// Keep one session wrapper per packet flow and call it from a serial lifecycle queue.
 public final class TunnelSession {
     private let adapter: PacketFlowAdapter
@@ -202,6 +211,40 @@ public final class TunnelSession {
     }
 
     public func stopAuto() throws { try nativeCall { try value?.stopAuto() } }
+
+    /// Pass the SDK window already allocated from the host's monotonic deadline; call off the lifecycle queue.
+    public func signalAuto(epoch: Int64, remainingMs: Int) throws -> TunnelAutoResult {
+        guard let value else { throw TunnelCoreError.stopped }
+        return try nativeCall {
+            let result = try value.signalAuto(epoch, remainingMs: remainingMs)
+            return TunnelAutoResult(
+                outcome: result.outcome, selectedOutbound: result.selectedOutbound.isEmpty ? nil : result.selectedOutbound,
+                networkEpoch: result.networkEpoch, engineGeneration: result.engineGeneration,
+                selectionGeneration: result.selectionGeneration, pinReleased: result.pinReleased
+            )
+        }
+    }
+
+    /// One bounded retry after an address-level 204 did not restore the system TUN; pass a fresh allocated window.
+    public func signalAutoTunFailed(selection: TunnelAutoResult, remainingMs: Int) throws -> TunnelAutoResult {
+        guard let value else { throw TunnelCoreError.stopped }
+        return try nativeCall {
+            let result = try value.signalAutoTunFailed(
+                selection.networkEpoch, engineGeneration: selection.engineGeneration,
+                selectionGeneration: selection.selectionGeneration, remainingMs: remainingMs
+            )
+            return TunnelAutoResult(
+                outcome: result.outcome, selectedOutbound: result.selectedOutbound.isEmpty ? nil : result.selectedOutbound,
+                networkEpoch: result.networkEpoch, engineGeneration: result.engineGeneration,
+                selectionGeneration: result.selectionGeneration, pinReleased: result.pinReleased
+            )
+        }
+    }
+
+    public func stopAutoForSelection(epoch: Int64, generation: Int64, selectionGeneration: Int64) throws {
+        guard let value else { throw TunnelCoreError.stopped }
+        try nativeCall { try value.stopAutoForSelection(epoch, generation: generation, selectionGeneration: selectionGeneration) }
+    }
 
     /// Pins an outbound in the expected generation, or clears the pin with an empty tag.
     public func setBalancerOverride(balancer: String, outboundTag: String, expectedGeneration: Int64) throws {

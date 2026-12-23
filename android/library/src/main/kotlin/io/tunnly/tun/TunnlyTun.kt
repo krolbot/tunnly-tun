@@ -118,6 +118,15 @@ data class TunnelState(
     val traffic: TunnelTraffic,
 )
 
+data class TunnelAutoResult(
+    val outcome: String,
+    val selectedOutbound: String?,
+    val networkEpoch: Long,
+    val engineGeneration: Long,
+    val selectionGeneration: Long,
+    val pinReleased: Boolean,
+)
+
 class TunnelSession internal constructor(private val native: Session) {
     /** RUNNING means the engine started, not that a remote endpoint is reachable. */
     fun state(): TunnelState = nativeCall {
@@ -167,6 +176,26 @@ class TunnelSession internal constructor(private val native: Session) {
     }
 
     fun stopAuto() { nativeCall { native.stopAuto() } }
+
+    /** Call on a worker; remainingMs is the SDK window already allocated from the host's monotonic deadline. */
+    fun signalAuto(epoch: Long, remainingMs: Long): TunnelAutoResult = nativeCall {
+        val result = native.signalAuto(epoch, remainingMs)
+        TunnelAutoResult(result.outcome, result.selectedOutbound.ifEmpty { null },
+            result.networkEpoch, result.engineGeneration, result.selectionGeneration, result.pinReleased)
+    }
+
+    /** One bounded retry after an address-level 204 did not restore the system TUN; pass a fresh allocated window. */
+    fun signalAutoTunFailed(selection: TunnelAutoResult, remainingMs: Long): TunnelAutoResult = nativeCall {
+        val result = native.signalAutoTunFailed(
+            selection.networkEpoch, selection.engineGeneration, selection.selectionGeneration, remainingMs,
+        )
+        TunnelAutoResult(result.outcome, result.selectedOutbound.ifEmpty { null },
+            result.networkEpoch, result.engineGeneration, result.selectionGeneration, result.pinReleased)
+    }
+
+    fun stopAutoForSelection(epoch: Long, generation: Long, selectionGeneration: Long) {
+        nativeCall { native.stopAutoForSelection(epoch, generation, selectionGeneration) }
+    }
 
     /** Pins an outbound in the expected generation, or clears the pin with an empty tag. */
     fun setBalancerOverride(balancer: String, outboundTag: String, expectedGeneration: Long) {

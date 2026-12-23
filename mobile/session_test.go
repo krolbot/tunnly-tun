@@ -420,6 +420,7 @@ func TestAutoSelectionIgnoresManualProbe(t *testing.T) {
 type selectorRuntime struct {
 	mu        sync.Mutex
 	overrides []string
+	override  func(string) error
 	tags      []string
 	probe     func(context.Context, string) error
 }
@@ -431,9 +432,17 @@ func (r *selectorRuntime) Candidates(string) ([]string, error) {
 	}
 	return []string{"out-a", "out-b"}, nil
 }
+func (r *selectorRuntime) ManagedCandidates(balancer string) ([]string, error) {
+	return r.Candidates(balancer)
+}
 func (r *selectorRuntime) Override(_ string, tag string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.override != nil {
+		if err := r.override(tag); err != nil {
+			return err
+		}
+	}
 	r.overrides = append(r.overrides, tag)
 	return nil
 }
@@ -444,7 +453,7 @@ func (r *selectorRuntime) Probe(ctx context.Context, tag, _ string, _ int) (time
 	return time.Millisecond, nil
 }
 
-func TestAutoSelectionRequiresConfirmedFailure(t *testing.T) {
+func TestAutoSelectionSwitchesAfterCompletedCurrentFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		calls := 0
 		r := &selectorRuntime{probe: func(_ context.Context, tag string) error {
@@ -460,8 +469,8 @@ func TestAutoSelectionRequiresConfirmedFailure(t *testing.T) {
 		waitSelected(t, s, "out-a")
 		time.Sleep(31 * time.Second)
 		synctest.Wait()
-		if got := r.overrideTargets(); len(got) != 1 || got[0] != "out-a" {
-			t.Fatalf("single failure switched selection: %v", got)
+		if got := r.overrideTargets(); len(got) != 2 || got[1] != "out-b" {
+			t.Fatalf("completed current failure did not switch: %v", got)
 		}
 		time.Sleep(30 * time.Second)
 		synctest.Wait()
@@ -486,7 +495,7 @@ func TestLateAutoResultCannotOverride(t *testing.T) {
 				switch action {
 				case "disable":
 					err = s.StopAuto()
-					want = 1 // Only the explicit restore of the profile strategy.
+					want = 0 // No selected pin was installed.
 				case "offline":
 					err = s.UpdateNetwork(1, nil)
 				case "stop":
@@ -501,12 +510,15 @@ func TestLateAutoResultCannotOverride(t *testing.T) {
 	}
 }
 
-func TestAutoSearchKeepsSelectionAndResumesPastDeadline(t *testing.T) {
+func TestAutoSearchProceedsAfterLocalTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		started := time.Now()
 		r := &selectorRuntime{
 			tags: []string{"a", "b", "c", "d", "e", "f", "g"},
 			probe: func(ctx context.Context, tag string) error {
+				if tag == "b" {
+					return engine.ErrProbe
+				}
 				if (tag == "a" && time.Since(started) == 0) || tag == "g" {
 					return nil
 				}
@@ -516,21 +528,15 @@ func TestAutoSearchKeepsSelectionAndResumesPastDeadline(t *testing.T) {
 		}
 		s := startTestSelector(t, r)
 		waitSelected(t, s, "a")
-		// 30s healthy interval + two 3s A failures + one 12s search window.
-		time.Sleep(49 * time.Second)
+		// Current times out locally; waves then reach G in the same pass.
+		time.Sleep(45 * time.Second)
 		synctest.Wait()
 		var state sessionState
 		if err := json.Unmarshal([]byte(s.State()), &state); err != nil {
 			t.Fatal(err)
 		}
-		if state.Selected != "a" || state.AutoStatus != code(engine.ErrNoCandidate) {
-			t.Fatalf("failed search lost A: %s", s.State())
-		}
-		// Allow the retry interval, A reconfirmation, and a probe before G.
-		time.Sleep(15 * time.Second)
-		synctest.Wait()
-		if got := r.overrideTargets(); len(got) != 2 || got[1] != "g" {
-			t.Fatalf("search did not resume after the last candidate: %v", got)
+		if state.Selected != "g" || state.AutoStatus != autoSelected {
+			t.Fatalf("waves did not reach G: %s", s.State())
 		}
 	})
 }
