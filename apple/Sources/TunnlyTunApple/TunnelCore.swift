@@ -243,7 +243,7 @@ public final class TunnelSession {
 
     public func stopAutoForSelection(epoch: Int64, generation: Int64, selectionGeneration: Int64) throws {
         guard let value else { throw TunnelCoreError.stopped }
-        try nativeCall { try value.stopAutoForSelection(epoch, generation: generation, selectionGeneration: selectionGeneration) }
+        try nativeCall { try value.stopAuto(forSelection: epoch, generation: generation, selectionGeneration: selectionGeneration) }
     }
 
     /// Pins an outbound in the expected generation, or clears the pin with an empty tag.
