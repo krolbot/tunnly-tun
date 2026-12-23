@@ -89,9 +89,9 @@ func TestAutoLoopbackCDNRoute(t *testing.T) {
 	}
 	const child = "TUNNLY_TEST_AUTO_FALLBACK_CHILD"
 	if os.Getenv(child) != "1" {
-		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAutoLoopbackCDNRoute$", "-test.timeout=42s")
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAutoLoopbackCDNRoute$", "-test.timeout=62s")
 		cmd.Env = append(os.Environ(), child+"=1")
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("isolated Xray fixture: %v\n%s", err, output)
@@ -105,9 +105,11 @@ func TestAutoLoopbackCDNRoute(t *testing.T) {
 	bStatus.Store(503)
 	cdnStatus.Store(204)
 	gate := &managedAutoGate{release: make(chan struct{})}
-	aBackend, aRequests, aFlows, closeA := historicalAutoHTTPS(t, certificate, &aStatus, gate)
-	bBackend, bRequests, bFlows, closeB := historicalAutoHTTPS(t, certificate, &bStatus, nil)
-	cdnBackend, cdnRequests, cdnFlows, _ := historicalAutoHTTPS(t, certificate, &cdnStatus, nil)
+	bothSilent := &managedAutoGate{release: make(chan struct{})}
+	defer close(bothSilent.release)
+	aBackend, aRequests, aFlows, closeA := historicalAutoHTTPS(t, certificate, &aStatus, gate, bothSilent)
+	bBackend, bRequests, bFlows, closeB := historicalAutoHTTPS(t, certificate, &bStatus, bothSilent)
+	cdnBackend, cdnRequests, cdnFlows, _ := historicalAutoHTTPS(t, certificate, &cdnStatus)
 	cert, key := managedGatewayCertificate(t)
 	aPort, stopA := managedAutoPeer(t, "xhttp", `{"host":"gateway.invalid","path":"/edge","mode":"auto"}`, aBackend.String(), cert, key)
 	bPort, stopB := managedAutoPeer(t, "grpc", `{"serviceName":"/edge/pipe|batch","authority":"gateway.invalid"}`, bBackend.String(), cert, key)
@@ -182,36 +184,68 @@ func TestAutoLoopbackCDNRoute(t *testing.T) {
 	if strings.Contains(session.State(), `"selectedOutbound"`) {
 		t.Fatalf("old pin remains: %s", session.State())
 	}
-	stopA()
-	stopB()
-	closeA()
-	closeB()
-	// Xray's burst observatory enforces ten seconds between checks and retains
-	// the last successful sample for another two intervals.
-	time.Sleep(22 * time.Second)
+	// HTTP 503 releases the SDK pin, but Xray's observatory still sees a live
+	// transport. This is not a CDN handoff or a working TUN health check.
 	beforeB := bFlows.Load()
-	for port := uint16(43003); port < 43013 && cdnFlows.Load() == 0; port++ {
-		autoNativeFlow(t, pipe, port, "flow.invalid")
-		time.Sleep(250 * time.Millisecond)
+	autoNativeFlow(t, pipe, 43003, "flow.invalid")
+	waitAutoFlow(t, bFlows, beforeB+1)
+	if cdnFlows.Load() != 0 {
+		t.Fatalf("HTTP 503 alone unexpectedly moved traffic to CDN: B=%d CDN=%d", bFlows.Load(), cdnFlows.Load())
 	}
-	if cdnFlows.Load() == 0 {
-		t.Fatalf("no native CDN flow after pin release: A=%d B=%d CDN=%d, probes=%d/%d/%d state=%s", aFlows.Load(), bFlows.Load(), cdnFlows.Load(), aRequests.Load(), bRequests.Load(), cdnRequests.Load(), session.State())
+
+	// Re-pin B in the same Session to exercise the distinct silent-A/B case.
+	bStatus.Store(204)
+	result, err = session.SignalAuto(first.Epoch, 6000)
+	if err != nil || result.Outcome != autoSelected || result.SelectedOutbound != "normal-b" {
+		t.Fatalf("failed to restore B pin before silent case: %+v %v", result, err)
 	}
-	if bFlows.Load() != beforeB || aFlows.Load() != beforeA {
-		t.Fatalf("post-release native route went through Normal: A=%d B=%d CDN=%d", aFlows.Load(), bFlows.Load(), cdnFlows.Load())
+	bStatus.Store(503)
+	beforeSilentA, beforeSilentB := aRequests.Load(), bRequests.Load()
+	bothSilent.block.Store(true)
+	started = time.Now()
+	result, err = session.SignalAuto(first.Epoch, 6000)
+	if err != nil || result.Outcome != autoTimeoutWithUntried || time.Since(started) < 3*time.Second || time.Since(started) >= 7*time.Second {
+		t.Fatalf("silent A/B must remain untried in allocated window: %+v %v elapsed=%s", result, err, time.Since(started))
 	}
-	if cdnRequests.Load() == 0 {
-		t.Fatal("CDN reserve did not answer the native observatory")
+	if aRequests.Load() <= beforeSilentA || bRequests.Load() <= beforeSilentB {
+		t.Fatalf("silent signal skipped a peer: A=%d→%d B=%d→%d", beforeSilentA, aRequests.Load(), beforeSilentB, bRequests.Load())
 	}
 	if err := session.StopAutoForSelection(first.Epoch, first.Engine, result.SelectionGeneration-1); !errors.Is(err, engine.ErrCancelled) {
 		t.Fatalf("stale stop changed selection: %v", err)
 	}
-	if err := session.StopAuto(); err != nil {
-		t.Fatal(err)
+	// A timeout need not release a pin; the generation-fenced stop must do so.
+	if err := session.StopAutoForSelection(result.NetworkEpoch, result.EngineGeneration, result.SelectionGeneration); err != nil {
+		t.Fatalf("cannot confirm stop after silent A/B: pinReleased=%t err=%v", result.PinReleased, err)
 	}
+	if strings.Contains(session.State(), `"selectedOutbound"`) {
+		t.Fatalf("pin survived confirmed stop: %s", session.State())
+	}
+
+	// Separately fail the transports, not just their HTTP status. Observe a
+	// fresh, unforced packet stream reaching CDN within a bounded wait.
+	transportFailedAt := time.Now()
+	stopA()
+	stopB()
+	closeA()
+	closeB()
+	deadline := time.Now().Add(25 * time.Second)
+	for port := uint16(43004); time.Now().Before(deadline) && cdnFlows.Load() == 0; port++ {
+		autoNativeFlow(t, pipe, port, "flow.invalid")
+		time.Sleep(250 * time.Millisecond)
+		if cdnFlows.Load() == 0 {
+			time.Sleep(750 * time.Millisecond)
+		}
+	}
+	if cdnFlows.Load() == 0 {
+		t.Fatalf("no native CDN flow after transport failure: A=%d B=%d CDN=%d, probes=%d/%d/%d state=%s", aFlows.Load(), bFlows.Load(), cdnFlows.Load(), aRequests.Load(), bRequests.Load(), cdnRequests.Load(), session.State())
+	}
+	if cdnRequests.Load() == 0 {
+		t.Fatal("CDN reserve did not answer the native observatory")
+	}
+	t.Logf("native CDN flow observed %s after transport failure (separate from 6000ms signal)", time.Since(transportFailedAt))
 }
 
-func historicalAutoHTTPS(t *testing.T, certificate tls.Certificate, status *atomic.Int32, gate *managedAutoGate) (net.Addr, *atomic.Int32, *atomic.Int32, func()) {
+func historicalAutoHTTPS(t *testing.T, certificate tls.Certificate, status *atomic.Int32, gates ...*managedAutoGate) (net.Addr, *atomic.Int32, *atomic.Int32, func()) {
 	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -225,8 +259,10 @@ func historicalAutoHTTPS(t *testing.T, certificate tls.Certificate, status *atom
 			return
 		}
 		requests.Add(1)
-		if gate != nil && gate.block.Load() {
-			<-gate.release
+		for _, gate := range gates {
+			if gate.block.Load() {
+				<-gate.release
+			}
 		}
 		w.WriteHeader(int(status.Load()))
 	})}
